@@ -17,6 +17,7 @@ stock Grafana OSS, and **importable n8n workflows**. Grafana core is not forked 
 | `grafana-plugin/` | `@grafana/create-plugin` React panel **n8n Execution & Node Inspector** (`n8n-execution-inspector-panel`). |
 | `n8n-templates/` | `global-error-workflow.json` and `log-run-telemetry.json`, both importable. |
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
+| `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |
 | `docker-compose.yml` | n8n, sidecar, Grafana, plus optional `postgres` and `build` profiles. |
 
 ## Quick start
@@ -63,6 +64,10 @@ The Error Trigger only fires for production executions (trigger, webhook, schedu
    docker compose exec sidecar node dist/backfill-cli.js --days 90 --webhook-data     # also store their webhook requests
    ```
    Failed runs get their error message and failed node from the n8n API. Re-running is safe, because rows merge by execution id.
+
+### Import the dashboards into an existing Grafana
+
+If you run your own Grafana instead of the provisioned one, import the files in [`dashboards/`](dashboards/) with **Dashboards → New → Import**. The import form asks for the sidecar URL, or for your SQLite datasource. See [dashboards/README.md](dashboards/README.md).
 
 ## What you get in Grafana
 
