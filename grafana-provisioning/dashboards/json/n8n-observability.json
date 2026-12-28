@@ -1,0 +1,108 @@
+{
+  "uid": "n8n-observability",
+  "title": "n8n Observability",
+  "description": "n8n executions, failures, error groups and LLM token usage from the telemetry sidecar.",
+  "tags": ["n8n", "observability"],
+  "editable": true,
+  "graphTooltip": 0,
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-24h", "to": "now" },
+  "timepicker": {},
+  "templating": {
+    "list": [
+      {
+        "name": "sidecar_url",
+        "label": "Sidecar URL",
+        "type": "constant",
+        "query": "http://localhost:4000",
+        "hide": 2,
+        "skipUrlSync": true
+      },
+      {
+        "name": "workflow",
+        "label": "Workflow (id or name, comma separated)",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" },
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Open n8n",
+      "type": "link",
+      "url": "http://localhost:5678",
+      "targetBlank": true,
+      "icon": "external link"
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "n8n-execution-inspector-panel",
+      "title": "n8n Execution & Node Inspector",
+      "description": "Click a row to inspect each node's input/output, timings and LLM prompts/responses.",
+      "gridPos": { "h": 22, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "sidecarUrl": "${sidecar_url}",
+        "readToken": "",
+        "n8nPublicUrl": "",
+        "defaultView": "executions",
+        "workflowFilter": "${workflow}",
+        "defaultStatus": "",
+        "pageSize": 100,
+        "showStats": true,
+        "autoRefreshSeconds": 0
+      }
+    },
+    {
+      "id": 2,
+      "type": "n8n-execution-inspector-panel",
+      "title": "Error groups",
+      "description": "Errors grouped by normalized message signature (numbers, ids, URLs and quoted values are masked). Click a group to drill into its executions.",
+      "gridPos": { "h": 12, "w": 12, "x": 0, "y": 22 },
+      "options": {
+        "sidecarUrl": "${sidecar_url}",
+        "readToken": "",
+        "n8nPublicUrl": "",
+        "defaultView": "groups",
+        "workflowFilter": "${workflow}",
+        "defaultStatus": "",
+        "pageSize": 50,
+        "showStats": false,
+        "autoRefreshSeconds": 0
+      }
+    },
+    {
+      "id": 3,
+      "type": "n8n-execution-inspector-panel",
+      "title": "Recent failures",
+      "gridPos": { "h": 12, "w": 12, "x": 12, "y": 22 },
+      "options": {
+        "sidecarUrl": "${sidecar_url}",
+        "readToken": "",
+        "n8nPublicUrl": "",
+        "defaultView": "executions",
+        "workflowFilter": "${workflow}",
+        "defaultStatus": "error",
+        "pageSize": 50,
+        "showStats": false,
+        "autoRefreshSeconds": 0
+      }
+    },
+    {
+      "id": 4,
+      "type": "text",
+      "title": "Setup",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 34 },
+      "options": {
+        "mode": "markdown",
+        "content": "**Collecting telemetry.** In n8n, import `/n8n-templates/global-error-workflow.json` and select it under *Workflow settings → Error workflow* for each workflow. Import `/n8n-templates/log-run-telemetry.json` and call it with *Execute Sub-workflow* at the end of a workflow to record `outcome_tag`, `token_count` and `metadata_json`.\n\n**Node-level details** are fetched live from n8n through the sidecar (`/api/n8n/execution/:id`), which holds the n8n API key server-side. Set `N8N_API_KEY` in `.env` and restart the sidecar. Once n8n prunes an execution, its stored telemetry is still shown in the drawer's *Telemetry* tab."
+      }
+    }
+  ]
+}

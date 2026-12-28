@@ -1,0 +1,73 @@
+{
+  "name": "Global Error Workflow → Telemetry Sidecar",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5f0a6c1e-3c3e-4a51-9a64-0c2b3b3f0001",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://sidecar:4000/ingest/error",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Telemetry-Source",
+              "value": "n8n-error-trigger"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ...$json, reported_at: $now.toISO() }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "5f0a6c1e-3c3e-4a51-9a64-0c2b3b3f0002",
+      "name": "Send to Telemetry Sidecar",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 0],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "notes": "Posts the raw Error Trigger item ({execution, workflow}) to the sidecar. If you set INGEST_TOKEN on the sidecar, add a header 'Authorization: Bearer <token>' (preferably via a Header Auth credential)."
+    },
+    {
+      "parameters": {
+        "content": "## Global Error Workflow\nSet this workflow as **Settings → Error workflow** on every workflow you want to observe.\n\nn8n runs it whenever a production execution fails and the sidecar stores the failure (workflow, execution id, failed node, error message, stack) so it survives execution pruning.\n\nThe sidecar later back-fills duration and final status from the n8n API when `N8N_API_KEY` is configured.",
+        "height": 260,
+        "width": 420
+      },
+      "id": "5f0a6c1e-3c3e-4a51-9a64-0c2b3b3f0003",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-40, -300]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Send to Telemetry Sidecar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

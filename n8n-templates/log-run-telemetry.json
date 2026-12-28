@@ -1,0 +1,88 @@
+{
+  "name": "Log Run Telemetry (sub-workflow)",
+  "nodes": [
+    {
+      "parameters": {
+        "workflowInputs": {
+          "values": [
+            { "name": "workflow_id" },
+            { "name": "workflow_name" },
+            { "name": "execution_id" },
+            { "name": "status" },
+            { "name": "outcome_tag" },
+            { "name": "failed_node" },
+            { "name": "error_message" },
+            { "name": "duration_ms", "type": "number" },
+            { "name": "token_count", "type": "number" },
+            { "name": "metadata_json", "type": "object" }
+          ]
+        }
+      },
+      "id": "8c7d2b10-41b4-4c55-8f0e-2d6a9e1a0001",
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://sidecar:4000/ingest/run",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Telemetry-Source",
+              "value": "n8n-run-telemetry"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workflow_id: $json.workflow_id, workflow_name: $json.workflow_name, execution_id: $json.execution_id, status: $json.status || 'success', outcome_tag: $json.outcome_tag || undefined, failed_node: $json.failed_node || undefined, error_message: $json.error_message || undefined, duration_ms: $json.duration_ms ?? undefined, token_count: $json.token_count ?? undefined, metadata_json: $json.metadata_json ?? undefined, finished_at: $now.toMillis() }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "8c7d2b10-41b4-4c55-8f0e-2d6a9e1a0002",
+      "name": "Send to Telemetry Sidecar",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 0],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput",
+      "notes": "Telemetry must never break the calling workflow, so errors are swallowed (continue on error)."
+    },
+    {
+      "parameters": {
+        "content": "## Log Run Telemetry\nCall this at the **end** of any workflow with an *Execute Sub-workflow* node (mode: **Run once with all items** or once per item, wait for completion off is fine).\n\nMap the inputs from the **calling** workflow:\n- `workflow_id` → `{{ $workflow.id }}`\n- `workflow_name` → `{{ $workflow.name }}`\n- `execution_id` → `{{ $execution.id }}`\n- `outcome_tag` → e.g. `ok`, `fallback_triggered`, `high_tokens`\n- `token_count` → e.g. `{{ $('OpenAI').item.json.usage.total_tokens }}`\n- `metadata_json` → any small object (≤ 64 KB)\n\nLeave `outcome_tag` empty to let the sidecar derive it (`error`, `high_tokens` above HIGH_TOKEN_THRESHOLD, else `ok`).",
+        "height": 400,
+        "width": 480
+      },
+      "id": "8c7d2b10-41b4-4c55-8f0e-2d6a9e1a0003",
+      "name": "How to use",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -440]
+    }
+  ],
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Send to Telemetry Sidecar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

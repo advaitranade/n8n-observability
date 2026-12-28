@@ -1,0 +1,31 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "n8n Execution & Node Inspector",
+  "id": "n8n-execution-inspector-panel",
+  "info": {
+    "keywords": [
+      "n8n",
+      "workflow",
+      "observability",
+      "llm",
+      "panel"
+    ],
+    "description": "Inspect n8n executions, failed nodes, error groups, node input/output payloads and LLM token usage via the n8n telemetry sidecar.",
+    "author": {
+      "name": "n8n-grafana observability"
+    },
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "links": [],
+    "screenshots": [],
+    "version": "%VERSION%",
+    "updated": "%TODAY%"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=13.2.0",
+    "plugins": []
+  }
+}

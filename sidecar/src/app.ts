@@ -1,0 +1,296 @@
+import { timingSafeEqual } from 'node:crypto';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import cors from '@fastify/cors';
+import type { Config } from './config.js';
+import type { Store } from './db/index.js';
+import { Enricher } from './enricher.js';
+import { inspectExecution } from './inspector.js';
+import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.js';
+import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
+import type { ExecutionRow, TelemetryEvent } from './types.js';
+
+export interface AppDeps {
+  config: Config;
+  store: Store;
+  n8n: N8nClient;
+  logger?: boolean | object;
+}
+
+const MAX_BATCH = 500;
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function tokenFrom(req: FastifyRequest, headerName: string): string | undefined {
+  const auth = req.headers.authorization;
+  if (auth?.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  const h = req.headers[headerName];
+  return Array.isArray(h) ? h[0] : h;
+}
+
+function requireToken(expected: string | undefined, headerName: string) {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!expected) {
+      return;
+    }
+    const got = tokenFrom(req, headerName);
+    if (!got || !safeEqual(got, expected)) {
+      return reply.code(401).send({ error: 'unauthorized' });
+    }
+  };
+}
+
+const csv = (v: unknown): string[] | undefined => {
+  if (typeof v !== 'string' || v.trim() === '') {
+    return undefined;
+  }
+  const list = v.split(',').map((s) => s.trim()).filter(Boolean);
+  return list.length ? list.slice(0, 100) : undefined;
+};
+
+function timeParam(v: unknown, name: string): number | undefined {
+  if (v === undefined || v === '') {
+    return undefined;
+  }
+  const t = parseTime(v);
+  if (t === null) {
+    throw new ValidationError(`Invalid "${name}" time`);
+  }
+  return t;
+}
+
+const listQuerySchema = {
+  type: 'object',
+  properties: {
+    from: { type: 'string' },
+    to: { type: 'string' },
+    status: { type: 'string' },
+    workflow: { type: 'string' },
+    outcome_tag: { type: 'string' },
+    error_signature: { type: 'string', maxLength: 300 },
+    q: { type: 'string', maxLength: 200 },
+    limit: { type: 'integer', minimum: 1, maximum: 1000, default: 200 },
+    offset: { type: 'integer', minimum: 0, default: 0 },
+  },
+} as const;
+
+const ingestBodySchema = {
+  anyOf: [
+    { type: 'object' },
+    { type: 'array', minItems: 1, maxItems: MAX_BATCH, items: { type: 'object' } },
+  ],
+} as const;
+
+export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
+  const { config, store, n8n } = deps;
+  const app = Fastify({
+    logger:
+      deps.logger ??
+      ({
+        level: config.logLevel,
+        redact: ['req.headers.authorization', 'req.headers["x-n8n-api-key"]', 'req.headers["x-ingest-token"]', 'req.headers["x-read-token"]'],
+      } as object),
+    bodyLimit: 2 * 1024 * 1024,
+    trustProxy: true,
+  });
+
+  const enricher = new Enricher(store, n8n, {
+      delayMs: config.enrichDelayMs,
+      maxAttempts: config.enrichMaxAttempts,
+      captureWebhookData: config.captureWebhookData,
+      webhookMaxBodyBytes: config.webhookMaxBodyBytes,
+    }, app.log);
+  app.addHook('onClose', async () => enricher.close());
+  // The enrichment queue is in memory: resume it for recent rows that still lack timing.
+  app.addHook('onReady', async () => {
+    if (!enricher.enabled) {
+      return;
+    }
+    const ids = await store.missingTiming(Date.now() - 86_400_000, 1000);
+    ids.forEach((id) => enricher.schedule(id));
+    if (ids.length) {
+      app.log.info({ count: ids.length }, 'resumed execution enrichment');
+    }
+  });
+
+  await app.register(cors, {
+    origin: config.corsOrigins === '*' ? true : config.corsOrigins,
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Read-Token', 'X-Ingest-Token'],
+    maxAge: 600,
+  });
+
+  app.setErrorHandler((err: Error & { statusCode?: number; validation?: unknown }, req, reply) => {
+    if (err instanceof ValidationError || err.validation) {
+      return reply.code(400).send({ error: 'bad_request', message: err.message });
+    }
+    if (err instanceof UpstreamError) {
+      return reply.code(err.statusCode).send({ error: 'upstream', message: err.message, upstream_status: err.upstreamStatus ?? null });
+    }
+    if (err.statusCode && err.statusCode < 500) {
+      return reply.code(err.statusCode).send({ error: 'request_error', message: err.message });
+    }
+    req.log.error({ err }, 'unhandled error');
+    return reply.code(500).send({ error: 'internal', message: 'Internal server error' });
+  });
+
+  const withUrl = (row: ExecutionRow) => ({
+    ...row,
+    n8n_url: n8nExecutionUrl(config.n8nPublicUrl, row.workflow_id, row.execution_id) ?? row.execution_url,
+  });
+
+  // Friendly index for people who open the sidecar URL in a browser.
+  app.get('/', async () => ({
+    service: 'n8n-telemetry-sidecar',
+    message: 'This is the telemetry API used by the Grafana "n8n Execution & Node Inspector" panel. Open Grafana to view the data.',
+    n8n_api_configured: n8n.configured,
+    endpoints: {
+      health: 'GET /health',
+      ingest_error: 'POST /ingest/error',
+      ingest_run: 'POST /ingest/run',
+      executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&q=&limit=&offset=',
+      execution: 'GET /api/executions/:executionId',
+      webhook_data: 'GET /api/executions/:executionId/webhook',
+      stats: 'GET /api/stats?from=&to=&workflow=',
+      n8n_execution: 'GET /api/n8n/execution/:executionId',
+    },
+  }));
+
+  app.get('/health', async () => {
+    let db = false;
+    try {
+      db = await store.ping();
+    } catch {
+      db = false;
+    }
+    return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount };
+  });
+
+  // ---------------------------------------------------------------- ingestion (n8n -> sidecar)
+  await app.register(async (ingest) => {
+    ingest.addHook('onRequest', requireToken(config.ingestToken, 'x-ingest-token'));
+
+    const handle = async (events: TelemetryEvent[]) => {
+      const rows: ExecutionRow[] = [];
+      for (const ev of events) {
+        const row = await store.upsert(ev);
+        rows.push(row);
+        if (
+          row.execution_id &&
+          (row.duration_ms === null || row.started_at === null || (config.captureWebhookData && !(await store.hasPayload(row.execution_id).catch(() => true))))
+        ) {
+          enricher.schedule(row.execution_id);
+        }
+      }
+      return {
+        ok: true,
+        count: rows.length,
+        results: rows.map((r) => ({ id: r.id, execution_id: r.execution_id, status: r.status, outcome_tag: r.outcome_tag })),
+      };
+    };
+
+    ingest.post('/ingest/error', { schema: { body: ingestBodySchema } }, async (req, reply) => {
+      const body = req.body as unknown;
+      const items = Array.isArray(body) ? body : [body];
+      const now = Date.now();
+      reply.code(202);
+      return handle(items.map((i) => normalizeErrorPayload(i, now)));
+    });
+
+    ingest.post('/ingest/run', { schema: { body: ingestBodySchema } }, async (req, reply) => {
+      const body = req.body as unknown;
+      const items = Array.isArray(body) ? body : [body];
+      const now = Date.now();
+      reply.code(202);
+      return handle(items.map((i) => normalizeRunPayload(i, { highTokenThreshold: config.highTokenThreshold }, now)));
+    });
+  });
+
+  // ---------------------------------------------------------------- read API (Grafana -> sidecar)
+  await app.register(async (api) => {
+    api.addHook('onRequest', requireToken(config.readToken, 'x-read-token'));
+
+    api.get('/api/executions', { schema: { querystring: listQuerySchema } }, async (req) => {
+      const q = req.query as Record<string, unknown>;
+      const res = await store.list({
+        from: timeParam(q.from, 'from'),
+        to: timeParam(q.to, 'to'),
+        status: csv(q.status),
+        workflow: csv(q.workflow),
+        outcome_tag: csv(q.outcome_tag),
+        error_signature: typeof q.error_signature === 'string' && q.error_signature ? q.error_signature : undefined,
+        q: typeof q.q === 'string' && q.q.trim() ? q.q.trim() : undefined,
+        limit: Number(q.limit ?? 200),
+        offset: Number(q.offset ?? 0),
+      });
+      return { total: res.total, items: res.items.map(withUrl) };
+    });
+
+    api.get('/api/executions/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!SAFE_ID.test(id)) {
+        throw new ValidationError('Invalid execution id');
+      }
+      const row = await store.getByExecutionId(id);
+      if (!row) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      return withUrl(row);
+    });
+
+    // Redacted webhook request captured for an execution (kept after n8n prunes the execution).
+    api.get('/api/executions/:id/webhook', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!SAFE_ID.test(id)) {
+        throw new ValidationError('Invalid execution id');
+      }
+      const payload = await store.getPayload(id);
+      if (!payload) {
+        return reply.code(404).send({ error: 'not_found', message: 'No webhook data stored for this execution' });
+      }
+      return payload;
+    });
+
+    api.get(
+      '/api/stats',
+      { schema: { querystring: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, workflow: { type: 'string' } } } } },
+      async (req) => {
+        const q = req.query as Record<string, unknown>;
+        return store.stats({ from: timeParam(q.from, 'from'), to: timeParam(q.to, 'to'), workflow: csv(q.workflow) });
+      }
+    );
+
+    // Server-side proxy: the n8n API key never leaves this process.
+    api.get(
+      '/api/n8n/execution/:id',
+      { schema: { querystring: { type: 'object', properties: { raw: { type: 'boolean', default: false } } } } },
+      async (req) => {
+        const { id } = req.params as { id: string };
+        const { raw } = req.query as { raw?: boolean };
+        if (!SAFE_ID.test(id)) {
+          throw new ValidationError('Invalid execution id');
+        }
+        const execution = await n8n.getExecution(id);
+        const workflowId = execution.workflowId !== undefined && execution.workflowId !== null ? String(execution.workflowId) : null;
+        // The public API response may not embed workflowData; fetch it (best effort) for node types & models.
+        const workflow = execution.workflowData || !workflowId ? null : await n8n.getWorkflow(workflowId);
+        const inspection = inspectExecution(execution, {
+          maxItemsPerNode: config.maxItemsPerNode,
+          workflow,
+          n8nUrl: n8nExecutionUrl(config.n8nPublicUrl, workflowId, id),
+        });
+        if (!inspection.execution.workflow_name) {
+          inspection.execution.workflow_name = (await store.getByExecutionId(id))?.workflow_name ?? null;
+        }
+        return raw ? { ...inspection, raw: execution } : inspection;
+      }
+    );
+  });
+
+  return app;
+}

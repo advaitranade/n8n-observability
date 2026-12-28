@@ -1,0 +1,74 @@
+{
+  "id": "1042",
+  "finished": false,
+  "mode": "webhook",
+  "retryOf": null,
+  "retrySuccessId": null,
+  "status": "error",
+  "startedAt": "2025-12-20T10:00:00.000Z",
+  "stoppedAt": "2025-12-20T10:00:02.500Z",
+  "workflowId": "wf_ai_1",
+  "waitTill": null,
+  "data": {
+    "startData": {},
+    "resultData": {
+      "lastNodeExecuted": "Format Reply",
+      "error": { "message": "Cannot read properties of undefined (reading 'text')", "node": { "name": "Format Reply" } },
+      "runData": {
+        "Webhook": [
+          {
+            "startTime": 1766224800000,
+            "executionTime": 2,
+            "executionIndex": 0,
+            "executionStatus": "success",
+            "source": [],
+            "data": {
+              "main": [[
+                { "json": { "chatInput": "What is 2+2?", "sessionId": "s-1" }, "binary": { "attachment": { "fileName": "a.png", "mimeType": "image/png", "fileSize": "12 kB", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk" } } }
+              ]]
+            }
+          }
+        ],
+        "AI Agent": [
+          {
+            "startTime": 1766224800010,
+            "executionTime": 2300,
+            "executionIndex": 1,
+            "executionStatus": "success",
+            "source": [{ "previousNode": "Webhook" }],
+            "data": { "main": [[{ "json": { "output": "2 + 2 = 4" } }]] }
+          }
+        ],
+        "OpenAI Chat Model": [
+          {
+            "startTime": 1766224800050,
+            "executionTime": 2100,
+            "executionIndex": 2,
+            "executionStatus": "success",
+            "source": [{ "previousNode": "AI Agent", "previousNodeRun": 0 }],
+            "inputOverride": {
+              "ai_languageModel": [[
+                { "json": { "messages": ["System: You are a helpful assistant\nHuman: What is 2+2?"], "estimatedTokens": 14, "options": { "model": "gpt-4o-mini", "temperature": 0 } } }
+              ]]
+            },
+            "data": {
+              "ai_languageModel": [[
+                { "json": { "response": { "generations": [[{ "text": "2 + 2 = 4", "generationInfo": { "finish_reason": "stop" } }]] }, "tokenUsage": { "completionTokens": 7, "promptTokens": 25, "totalTokens": 32 } } }
+              ]]
+            }
+          }
+        ],
+        "Format Reply": [
+          {
+            "startTime": 1766224802400,
+            "executionTime": 5,
+            "executionIndex": 3,
+            "executionStatus": "error",
+            "source": [{ "previousNode": "AI Agent" }],
+            "error": { "message": "Cannot read properties of undefined (reading 'text')", "description": "Check the expression in field 'reply'" }
+          }
+        ]
+      }
+    }
+  }
+}

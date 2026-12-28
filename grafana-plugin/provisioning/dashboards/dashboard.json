@@ -1,0 +1,39 @@
+{
+  "title": "n8n Execution Inspector (plugin dev)",
+  "uid": "n8n-inspector-dev",
+  "schemaVersion": 41,
+  "editable": true,
+  "time": { "from": "now-7d", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "n8n-execution-inspector-panel",
+      "title": "Executions",
+      "gridPos": { "h": 18, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "sidecarUrl": "http://localhost:4000",
+        "readToken": "",
+        "n8nPublicUrl": "",
+        "defaultView": "executions",
+        "workflowFilter": "",
+        "defaultStatus": "",
+        "pageSize": 100,
+        "showStats": true,
+        "autoRefreshSeconds": 0
+      }
+    },
+    {
+      "id": 2,
+      "type": "n8n-execution-inspector-panel",
+      "title": "Error groups",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 18 },
+      "options": {
+        "sidecarUrl": "http://localhost:4000",
+        "defaultView": "groups",
+        "showStats": false,
+        "pageSize": 100,
+        "autoRefreshSeconds": 0
+      }
+    }
+  ]
+}

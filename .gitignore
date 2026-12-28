@@ -1,0 +1,25 @@
+# secrets / local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# dependencies and build output
+node_modules/
+dist/
+
+# local data
+data/
+*.db
+*.db-*
+*.sqlite
+*.tgz
+*.bak*
+
+# tooling
+*.log
+.eslintcache
+grafana-plugin/*.zip
+grafana-plugin/test-results/
+grafana-plugin/playwright-report/

@@ -1,0 +1,10 @@
+{
+  "id": "wf_ai_1",
+  "name": "Support Bot",
+  "nodes": [
+    { "name": "Webhook", "type": "n8n-nodes-base.webhook", "parameters": {} },
+    { "name": "AI Agent", "type": "@n8n/n8n-nodes-langchain.agent", "parameters": {} },
+    { "name": "OpenAI Chat Model", "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi", "parameters": { "model": { "__rl": true, "mode": "list", "value": "gpt-4o-mini", "cachedResultName": "gpt-4o-mini" } } },
+    { "name": "Format Reply", "type": "n8n-nodes-base.set", "parameters": {} }
+  ]
+}

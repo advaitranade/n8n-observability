@@ -1,0 +1,122 @@
+# n8n + telemetry sidecar + stock Grafana OSS with the n8n Execution Inspector panel mounted as an
+# unsigned plugin. Nothing in Grafana core is modified, so Grafana/n8n upgrades are a tag bump.
+#
+#   1. Build the panel once:   docker compose --profile build run --rm plugin-builder
+#   2. Start the stack:        docker compose up -d
+#   3. Create an n8n API key (n8n → Settings → n8n API), put it in .env as N8N_API_KEY,
+#      then: docker compose up -d sidecar
+#
+# Optional Postgres for the sidecar: set DATABASE_URL in .env and add `--profile postgres`.
+
+name: n8n-observability
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  n8n:
+    <<: *restart
+    image: n8nio/n8n:${N8N_VERSION:-3.7.6}
+    ports:
+      - "${N8N_HOST_PORT:-5678}:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}/
+      N8N_EDITOR_BASE_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}
+      N8N_SECURE_COOKIE: "false" # local http only; remove behind HTTPS
+      GENERIC_TIMEZONE: ${TZ:-UTC}
+      TZ: ${TZ:-UTC}
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      # Execution data is pruned by n8n; the sidecar keeps the telemetry history independently.
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: ${N8N_EXECUTIONS_MAX_AGE_HOURS:-168}
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: all
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n-templates:/templates:ro
+    depends_on:
+      sidecar:
+        condition: service_healthy
+
+  sidecar:
+    <<: *restart
+    build: ./sidecar
+    image: n8n-telemetry-sidecar:local
+    ports:
+      - "${SIDECAR_HOST_PORT:-4000}:4000" # the browser (Grafana panel) calls the read API directly
+    environment:
+      PORT: "4000"
+      SQLITE_PATH: /data/telemetry.db
+      DATABASE_URL: ${DATABASE_URL:-}
+      N8N_BASE_URL: http://n8n:5678
+      N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}
+      N8N_API_KEY: ${N8N_API_KEY:-}
+      CORS_ORIGINS: ${GRAFANA_PUBLIC_URL:-http://localhost:3000}
+      INGEST_TOKEN: ${INGEST_TOKEN:-}
+      READ_TOKEN: ${READ_TOKEN:-}
+      HIGH_TOKEN_THRESHOLD: ${HIGH_TOKEN_THRESHOLD:-4000}
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      LOG_LEVEL: ${SIDECAR_LOG_LEVEL:-info}
+    volumes:
+      - sidecar_data:/data
+
+  grafana:
+    <<: *restart
+    # Stock Grafana OSS. grafana/grafana is the OSS edition; the legacy grafana/grafana-oss repository
+    # stopped at 13.0.2, below this plugin's minimum (13.2.0).
+    image: ${GRAFANA_IMAGE:-grafana/grafana}:${GRAFANA_VERSION:-13.2.4}
+    ports:
+      - "${GRAFANA_HOST_PORT:-3000}:3000"
+    environment:
+      GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: n8n-execution-inspector-panel
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_SERVER_ROOT_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3000}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/json/n8n-observability.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana-plugin/dist:/var/lib/grafana/plugins/n8n-execution-inspector-panel:ro
+      - ./grafana-provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      sidecar:
+        condition: service_healthy
+
+  # Optional durable store for the sidecar: docker compose --profile postgres up -d
+  # and DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemetry in .env
+  postgres:
+    <<: *restart
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telemetry}
+      POSTGRES_DB: telemetry
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 5s
+      retries: 10
+
+  # One-shot builder so the plugin can be compiled without a local Node 24 toolchain:
+  #   docker compose --profile build run --rm plugin-builder
+  plugin-builder:
+    profiles: ["build"]
+    image: node:24-bookworm
+    working_dir: /work
+    command: sh -c "npm ci --no-audit --no-fund && npm run build"
+    volumes:
+      - ./grafana-plugin:/work
+      - plugin_node_modules:/work/node_modules
+
+volumes:
+  n8n_data:
+  sidecar_data:
+  grafana_data:
+  postgres_data:
+  plugin_node_modules:

@@ -1,0 +1,60 @@
+import { formatDuration, formatNumber, n8nLink, outcomeColor, shortNodeType, sortRows, splitList, statusColor } from './format';
+import { buildQueryString } from './api';
+
+describe('format helpers', () => {
+  it('formats durations', () => {
+    expect(formatDuration(null)).toBe('–');
+    expect(formatDuration(250)).toBe('250 ms');
+    expect(formatDuration(2500)).toBe('2.50 s');
+    expect(formatDuration(42_000)).toBe('42.0 s');
+    expect(formatDuration(125_000)).toBe('2m 5s');
+  });
+
+  it('formats numbers', () => {
+    expect(formatNumber(1234567)).toBe('1,234,567');
+    expect(formatNumber(null)).toBe('–');
+  });
+
+  it('maps statuses and outcome tags to badge colors', () => {
+    expect(statusColor('success')).toBe('green');
+    expect(statusColor('error')).toBe('red');
+    expect(statusColor('whatever')).toBe('darkgrey');
+    expect(outcomeColor('ok')).toBe('green');
+    expect(outcomeColor('fallback_triggered')).toBe('orange');
+    expect(outcomeColor('high_tokens')).toBe('purple');
+    expect(outcomeColor('custom')).toBe('blue');
+  });
+
+  it('shortens node types', () => {
+    expect(shortNodeType('@n8n/n8n-nodes-langchain.lmChatOpenAi')).toBe('lmChatOpenAi');
+    expect(shortNodeType(null)).toBe('');
+  });
+
+  it('splits lists and ignores unresolved/all variables', () => {
+    expect(splitList(' a, b ,,')).toEqual(['a', 'b']);
+    expect(splitList('$workflow')).toEqual([]);
+    expect(splitList('All')).toEqual([]);
+  });
+
+  it('builds n8n links with optional override', () => {
+    const row = { n8n_url: 'http://sidecar-default/x', workflow_id: 'w 1', execution_id: '9' };
+    expect(n8nLink(row)).toBe('http://sidecar-default/x');
+    expect(n8nLink(row, 'https://n8n.example.com/')).toBe('https://n8n.example.com/workflow/w%201/executions/9');
+  });
+
+  it('sorts rows with nulls last', () => {
+    const rows = [
+      { ts: 1, duration_ms: null, token_count: 1, workflow_name: 'b', status: 'x', outcome_tag: null },
+      { ts: 2, duration_ms: 5, token_count: 2, workflow_name: 'a', status: 'x', outcome_tag: null },
+      { ts: 3, duration_ms: 1, token_count: 3, workflow_name: 'c', status: 'x', outcome_tag: null },
+    ];
+    expect(sortRows(rows, 'duration_ms', 'desc').map((r) => r.ts)).toEqual([2, 3, 1]);
+    expect(sortRows(rows, 'duration_ms', 'asc').map((r) => r.ts)).toEqual([3, 2, 1]);
+    expect(sortRows(rows, 'workflow_name', 'asc').map((r) => r.workflow_name)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('builds query strings', () => {
+    expect(buildQueryString({ a: 1, b: ['x', 'y'], c: undefined, d: '', e: [] })).toBe('?a=1&b=x%2Cy');
+    expect(buildQueryString({})).toBe('');
+  });
+});
