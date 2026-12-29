@@ -17,12 +17,12 @@ const options: InspectorOptions = {
   autoRefreshSeconds: 0,
 };
 
-function renderPanel(overrides: Partial<InspectorOptions> = {}) {
+function renderPanel(overrides: Partial<InspectorOptions> = {}, width = 1200) {
   const from = dateTime(1766224000000);
   const to = dateTime(1766228000000);
   const props = {
     options: { ...options, ...overrides },
-    width: 1200,
+    width,
     height: 600,
     timeRange: { from, to, raw: { from, to } },
     replaceVariables: (s: string) => s,
@@ -84,8 +84,77 @@ describe('InspectorPanel', () => {
     const groups = await screen.findAllByTestId('error-group-row');
     fireEvent.click(groups[0]);
     await waitFor(() =>
-      expect(fetchMock.mock.calls.some(([u]) => String(u).includes('error_signature=Cannot+read+properties'))).toBe(true)
+      expect(
+        fetchMock.mock.calls.some(([u]) => {
+          const p = new URL(String(u)).searchParams;
+          return p.get('error_signature') === "Cannot read properties of undefined (reading 'text')" && p.get('failed_node') === 'Format Reply';
+        })
+      ).toBe(true)
     );
+    expect(await screen.findByTestId('node-filter')).toHaveTextContent('Format Reply');
+  });
+
+  it('summarises each error group by failures, distinct items and peak per minute', async () => {
+    renderPanel({ defaultView: 'groups' });
+    const summaries = await screen.findAllByTestId('group-summary');
+    expect(summaries.map((s) => s.textContent)).toEqual([
+      '1 failure · —', // no identifier in the message: no guess
+      '20 failures · 1 item', // one item failing repeatedly
+      '20 failures · 20 items · peak 20/min', // many items failing together
+    ]);
+    expect(screen.getAllByTestId('group-item').map((b) => b.textContent)).toEqual([
+      'D-412 ×20',
+      '10001 ×1',
+      '10002 ×1',
+      '10003 ×1',
+      '10004 ×1',
+      '10005 ×1',
+    ]);
+  });
+
+  it('shows each group\'s failed node and filters to failures without a node', async () => {
+    renderPanel({ defaultView: 'groups' });
+    const nodes = await screen.findAllByTestId('group-node');
+    expect(nodes.map((n) => n.textContent)).toEqual(['in Format Reply', 'in Charge Card', 'no failed node']);
+    fireEvent.click(screen.getAllByTestId('error-group-row')[2]);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => {
+          const p = new URL(String(u)).searchParams;
+          return p.get('error_signature') === 'Sync failed for contact <n>' && p.has('failed_node') && p.get('failed_node') === '';
+        })
+      ).toBe(true)
+    );
+    expect(await screen.findByTestId('node-filter')).toHaveTextContent('(none)');
+  });
+
+  it('fits the error groups table to the panel width', async () => {
+    const { unmount } = renderPanel({ defaultView: 'groups' }); // 1200px wide
+    await screen.findAllByTestId('group-summary');
+    expect(screen.queryByRole('columnheader', { name: 'Example' })).not.toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'First / last seen' })).toBeInTheDocument();
+    expect(screen.getAllByTestId('group-seen')[1].children).toHaveLength(2);
+    unmount();
+    renderPanel({ defaultView: 'groups' }, 1600);
+    expect(await screen.findByRole('columnheader', { name: 'Example' })).toBeInTheDocument();
+  });
+
+  it('filters the executions table to an item when it is clicked', async () => {
+    renderPanel({ defaultView: 'groups' });
+    const [d412] = await screen.findAllByTestId('group-item');
+    fireEvent.click(d412);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => {
+          const p = new URL(String(u)).searchParams;
+          return p.get('error_signature') === 'Order <id> failed: card declined' && p.get('failed_node') === 'Charge Card' && p.get('error_item') === 'D-412';
+        })
+      ).toBe(true)
+    );
+    expect(await screen.findByTestId('item-filter')).toHaveTextContent('D-412');
+    await screen.findAllByTestId('execution-row');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove item filter' }));
+    await waitFor(() => expect(screen.queryByTestId('item-filter')).not.toBeInTheDocument());
   });
 
   it('shows a helpful error when the sidecar is unreachable', async () => {

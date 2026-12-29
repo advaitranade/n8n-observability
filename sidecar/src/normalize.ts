@@ -87,30 +87,258 @@ export function normalizeTag(v: unknown): string | null {
     .replace(/^_+|_+$/g, '') || null;
 }
 
+// ---------------------------------------------------------------- error signatures
+//
+// A signature is the first line of an error message with the values that change from run to run masked,
+// so failures with the same cause group together while different causes stay apart. The rules below run in
+// order; each match is either masked (replaced by a placeholder), kept (left as written), or skipped (left
+// for the later rules). When it is unclear whether a value names a cause or a run, it is masked.
+
+/** Bumped whenever the rules change; stored signatures are recalculated on startup (see SqlStore.init). */
+export const SIGNATURE_VERSION = 2;
+
+type TokenKind = 'url' | 'email' | 'uuid' | 'time' | 'host' | 'hex' | 'duration' | 'str' | 'status' | 'code' | 'id' | 'n';
+type Decision = 'mask' | 'keep' | 'skip';
+
+interface SignatureRule {
+  kind: TokenKind;
+  re: RegExp;
+  /** Placeholder for a masked value. */
+  mask: (match: string) => string;
+  /** Default: always mask. */
+  decide?: (value: string, before: string, after: string) => Decision;
+}
+
+/** Words before a number that make it a record identifier ("order 1234", "item #42", "id: 99"). */
+const ID_KEYWORD =
+  /(?:^|[^\w])(?:ids?|#|no\.?|nr\.?|number|ref(?:erence)?|key|order|item|record|row|user|customer|client|contact|lead|deal|account|invoice|ticket|issue|case|job|task|product|sku|subscription|payment|transaction|txn|shipment|document|doc|file|message|msg|post|entity|object|member|employee|patient|booking|reservation|execution|event)\s*(?:id)?\s*[:#=]?\s*#?$/i;
+
+/** Text right before an HTTP status code: "status 503", "status code 401", "HTTP/1.1 404", "returned 500". */
+const STATUS_BEFORE =
+  /(?:^|[^\w])(?:status(?:[\s_-]*code)?|http(?:\/\d(?:\.\d)?)?|returned|responded(?:\s+with)?|response(?:[\s_-]*code)?|received|got|error|failed\s+with)\s*[:=]?\s*$/i;
+/** Reason phrase right after an HTTP status code ("404 Not Found"). Case-sensitive, so "item 42 not found" does not count. */
+const HTTP_REASON_AFTER =
+  /^\s*[-:]?\s*(?:Not Found|Bad Request|Unauthori[sz]ed|Forbidden|Internal Server Error|Service Unavailable|Bad Gateway|Gateway Time-?out|Too Many Requests|Conflict|Unprocessable (?:Entity|Content)|Method Not Allowed|Payload Too Large|Request Timeout|Not Acceptable|Precondition Failed|Gone|NOT FOUND|BAD REQUEST|UNAUTHORI[SZ]ED|FORBIDDEN|INTERNAL SERVER ERROR|SERVICE UNAVAILABLE|BAD GATEWAY|TOO MANY REQUESTS)\b/;
+
+/** Text right before an error code: "code 23505", "SQLSTATE 23505", "errno: 1213", "error code 1062". */
+const CODE_BEFORE = /(?:^|[^\w])(?:error[\s_-]*code|errorcode|err(?:or)?[\s_-]*no|errno|code|sql[\s_-]*state|reason[\s_-]*code|exit[\s_-]*code|sub[\s_-]*code)\s*[:=#]?\s*["'(]?$/i;
+/** ...except codes that are per-record data: zip codes, promo codes, verification codes. */
+const DATA_CODE_BEFORE =
+  /(?:zip|postal|post|promo|coupon|discount|voucher|gift|country|area|phone|auth(?:orization)?|verification|otp|access|confirmation|invite|invitation|referral|tracking|product|item|sku|order)[\s_-]*code\s*[:=#]?\s*["'(]?$/i;
+/** Error codes recognisable on their own: Mongo E11000, Oracle ORA-00001, ERR_HTTP2_... style constants. */
+const KNOWN_CODE = /^(?:E\d{4,5}|ORA-\d{5}|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)$/;
+
+/** Text before a quoted value that makes it a field, property or column name ("field 'email'", "reading 'name'"). */
+const FIELD_BEFORE =
+  /(?:^|[^\w])(?:fields?|propert(?:y|ies)|props?|columns?|cols?|attributes?|attrs?|parameters?|params?|arguments?|args?|keys?|headers?|variables?|vars?|options?|settings?|reading|path|constraint|index|table|relation)\s*[:=]?\s*$/i;
+/** Text after a quoted value that makes it a field name ('"email" is required', "'phone' must be a string"). */
+const FIELD_AFTER =
+  /^\s*(?:is\s+(?:required|a\s+required\b|not\s+allowed|not\s+a\s+valid|invalid)|must\s+(?:be|not|have|contain|match)\b|should\s+(?:be|not|have)\b|cannot\s+be\s+(?:empty|blank|null)|can't\s+be\s+(?:empty|blank|null)|(?:field|property|column|attribute|parameter)\b)/i;
+/** A field-like name: email, user_id, address.line1, items[0]. */
+const FIELD_NAME = /^[A-Za-z_$][\w$.\-[\]]{0,63}$/;
+/** A display name with spaces, accepted only after a field keyword: n8n's 'Parameter "Template Name or ID"'. */
+const SPACED_FIELD_NAME = /^[A-Za-z][\w .-]{0,63}$/;
+/** Quoted values shaped like record ids are masked even after a field keyword: CUS-0042, A-77, user_8f3a. */
+const ID_SHAPED = /^[A-Za-z]{0,6}[-_]?\d{2,}$|^[a-z]+_[0-9a-f]*\d[0-9a-f]*$/i;
+
+const SENTINEL = /<([\uE000-\uF8FF])>/g;
+const onlySentinels = (s: string) => s.trim() !== '' && s.replace(SENTINEL, '').trim() === '';
+
+function decideQuoted(match: string, before: string, after: string): Decision {
+  const inner = match.slice(1, -1);
+  if (onlySentinels(inner)) {
+    return 'keep'; // a quoted URL, email or uuid: keep the quotes, the inner value is already masked
+  }
+  if (/[\uE000-\uF8FF]/.test(inner) || ID_SHAPED.test(inner) || !/[A-Za-z]/.test(inner)) {
+    return 'mask';
+  }
+  if (FIELD_BEFORE.test(before) && (FIELD_NAME.test(inner) || SPACED_FIELD_NAME.test(inner))) {
+    return 'keep';
+  }
+  if (FIELD_AFTER.test(after) && FIELD_NAME.test(inner) && !/\d/.test(inner)) {
+    return 'keep';
+  }
+  return 'mask';
+}
+
+const quoted = (q: string) => (m: string) => `${m[0] ?? q}<str>${m[m.length - 1] ?? q}`;
+
+/** The ordered rules. Earlier rules win: a value masked or kept by one rule is not seen by the next ones. */
+const SIGNATURE_RULES: SignatureRule[] = [
+  // 1-6: values that are always per-run or per-environment
+  { kind: 'url', re: /https?:\/\/[^\s"'`<>]+/gi, mask: () => '<url>' },
+  { kind: 'email', re: /[\w.+-]+@[\w-]+\.[\w.-]+/g, mask: () => '<email>' },
+  { kind: 'uuid', re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, mask: () => '<uuid>' },
+  { kind: 'time', re: /\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?\b/gi, mask: () => '<time>' },
+  { kind: 'host', re: /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b/g, mask: () => '<host>' },
+  { kind: 'hex', re: /\b0x[0-9a-f]+\b|\b[0-9a-f]{16,}\b/gi, mask: () => '<hex>' },
+  // 7: durations ("30000ms", "30 seconds", "1.5s")
+  {
+    kind: 'duration',
+    re: /(?<![\w.-])\d+(?:\.\d+)?\s?(?:ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)(?![\w>])/gi,
+    mask: () => '<duration>',
+  },
+  // 8: quoted values: field, property and column names are kept, everything else is masked
+  { kind: 'str', re: /(?<![\w\\])"[^"\n]*"/g, mask: quoted('"'), decide: decideQuoted },
+  { kind: 'str', re: /(?<![A-Za-z0-9\\])'[^'\n]*'(?![A-Za-z])/g, mask: quoted("'"), decide: decideQuoted },
+  { kind: 'str', re: /`[^`\n]*`/g, mask: quoted('`'), decide: decideQuoted },
+  // 9: HTTP status codes are kept when the text around them says so; other numbers fall through
+  {
+    kind: 'status',
+    re: /(?<![\w.-])[1-5]\d\d(?![\w.-])/g,
+    mask: () => '<n>',
+    decide: (_v, before, after) => (!ID_KEYWORD.test(before) && (STATUS_BEFORE.test(before) || HTTP_REASON_AFTER.test(after)) ? 'keep' : 'skip'),
+  },
+  // 10: error codes are kept after "code"/"errno"/"SQLSTATE", or when recognisable on their own
+  {
+    kind: 'code',
+    re: /(?<![\w<-])(?=[\w-]*\d)[A-Za-z0-9][\w-]*(?![\w>])/g,
+    mask: () => '<n>',
+    decide: (v, before) =>
+      KNOWN_CODE.test(v) || (CODE_BEFORE.test(before) && !DATA_CODE_BEFORE.test(before) && /^[A-Z0-9_-]{2,12}$/i.test(v)) ? 'keep' : 'skip',
+  },
+  // 11: remaining tokens mixing letters and digits are ids (order D-412, user_8f3a, INV2024)
+  { kind: 'id', re: /(?<![\w<-])(?=[\w-]*\d)(?=[\w-]*[a-z])[a-z0-9][\w-]*(?![\w>])/gi, mask: () => '<id>' },
+  // 12: remaining numbers
+  { kind: 'n', re: /\b\d+(?:\.\d+)?\b/g, mask: () => '<n>' },
+];
+
+interface Token {
+  kind: TokenKind;
+  /** The text as matched, with earlier tokens inside it still as sentinels. */
+  match: string;
+  /** The original text. */
+  value: string;
+  keep: boolean;
+  before: string;
+  after: string;
+}
+
+/** Runs the rules over the first line of a message; returns the text with every token as a sentinel. */
+function tokenize(message: string): { text: string; tokens: Token[] } {
+  let text = message.split(/\r?\n/)[0] ?? message;
+  const tokens: Token[] = [];
+  // Each token becomes "<c>" (the same shape as a placeholder, so later rules see the same context),
+  // where c is a private-use character numbering the token.
+  const restore = (s: string): string => s.replace(SENTINEL, (_m, c: string) => tokens[c.charCodeAt(0) - 0xe000]!.value);
+  for (const rule of SIGNATURE_RULES) {
+    const current = text;
+    text = current.replace(rule.re, (match: string, ...rest: unknown[]) => {
+      if (tokens.length >= 0x18ff) {
+        return match;
+      }
+      const offset = rest.find((r) => typeof r === 'number') as number;
+      const before = restore(current.slice(Math.max(0, offset - 40), offset));
+      const after = restore(current.slice(offset + match.length, offset + match.length + 40));
+      const decision = rule.decide ? rule.decide(match, before, after) : 'mask';
+      if (decision === 'skip') {
+        return match;
+      }
+      tokens.push({ kind: rule.kind, match, value: restore(match), keep: decision === 'keep', before, after });
+      return `<${String.fromCharCode(0xe000 + tokens.length - 1)}>`;
+    });
+  }
+  return { text, tokens };
+}
+
 /**
- * Reduces an error message to a stable "signature" so that errors differing only by IDs, numbers,
- * timestamps, URLs or quoted values group together (e.g. "Item 42 not found" ~ "Item 7 not found").
+ * Reduces an error message to a stable "signature": failures with the same cause share it, while different
+ * causes stay apart. "Item 42 not found" ~ "Item 7 not found", but "status code 401" ≠ "status code 503"
+ * and 'field "email" is required' ≠ 'field "phone" is required'.
  */
 export function errorSignature(message: string | null | undefined): string | null {
   if (!message) {
     return null;
   }
-  const firstLine = message.split(/\r?\n/)[0] ?? message;
-  const sig = firstLine
-    .replace(/https?:\/\/\S+/gi, '<url>')
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
-    .replace(/\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(z|[+-]\d{2}:?\d{2})?\b/gi, '<time>')
-    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '<email>')
-    .replace(/\b0x[0-9a-f]+\b/gi, '<hex>')
-    .replace(/\b[0-9a-f]{16,}\b/gi, '<hex>')
-    .replace(/"[^"]*"/g, '"<str>"')
-    .replace(/'[^']*'/g, "'<str>'")
-    // identifier-like tokens mixing letters and digits (order D-412, user_8f3a, INV2024) -> <id>
-    .replace(/(?<![\w<-])(?=[\w-]*\d)(?=[\w-]*[a-z])[a-z0-9][\w-]*(?![\w>])/gi, '<id>')
-    .replace(/\b\d+(\.\d+)?\b/g, '<n>')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const { text, tokens } = tokenize(message);
+  const render = (s: string): string =>
+    s.replace(SENTINEL, (_m, c: string) => {
+      const t = tokens[c.charCodeAt(0) - 0xe000]!;
+      return t.keep ? render(t.match) : SIGNATURE_RULES.find((r) => r.kind === t.kind)!.mask(t.match);
+    });
+  const sig = render(text).replace(/\s+/g, ' ').trim();
   return sig.slice(0, 300) || null;
+}
+
+// ---------------------------------------------------------------- affected items
+
+/** Words that make the number after them a quantity, limit, position or status code, never an identifier. */
+const NOT_ID_BEFORE =
+  /(?:^|[^\w])(?:status(?:\s*code)?|code|http(?:\/[\d.]+)?|returned|responded|response|error|after|timeout|timed\s+out|of|in|took|waited|wait|exceeded|limit|max(?:imum)?|min(?:imum)?|port|line|col(?:umn)?|position|pos|offset|index|attempts?|retry|retries|try|tries|length|size|page|top|first|last|version|than|over|under|least|most|only|to|every|per|vs\.?)\s*[:=]?\s*$|[<>]=?\s*$/i;
+/** Units after a number: sizes, rates, counts (durations are masked as <duration> before this). */
+const UNIT_AFTER =
+  /^\s*(?:%|percent|b|bytes?|kb|mb|gb|kib|mib|gib|chars?|characters?|tokens?|requests?|req|calls?|attempts?|retries|times|items|records|rows|results|entries)(?![\w])/i;
+/** n8n's default node names ("HTTP Request1", "Code2") look like ids but name a node, not an item. */
+const NODE_NAME = /^[A-Z][a-z]+\d{1,2}$/;
+/** Letter+digit tokens that are technical constants (units, versions, encodings, model names), not identifiers. */
+const TECH_TOKEN =
+  /^(?:\d+(?:\.\d+)?(?:kb|mb|gb|b|x|px|st|nd|rd|th)|[1-5]xx|v\d+(?:[.-]\w+)*|utf-?\d+|base\d+|sha-?\d+|md\d|https?\d?|h[1-6]|ipv[46]|oauth\d?|x\d{3}|s3|ec2|e\d+|es\d+|tls\d*|ssl\d*|gpt-[\w.-]+|o\d(?:-\w+)?|claude-[\w.-]+|gemini-[\w.-]+|llama[\w.-]*|mistral[\w.-]*|[a-z]+-?\d+(?:\.\d+)+)$/i;
+
+/**
+ * The identifiers in an error message, in order of appearance: the masked values that name a thing (order and
+ * record numbers, mixed ids like D-412, uuids, hex ids, emails, id-like quoted values), but not durations,
+ * sizes, limits, positions, status or error codes, field names, timestamps, hosts or URLs.
+ * Returns [] when the message names nothing, so callers can show "—" instead of guessing.
+ */
+export function errorIdentifiers(message: string | null | undefined): string[] {
+  if (!message) {
+    return [];
+  }
+  const { text, tokens } = tokenize(message);
+  const ids: string[] = [];
+  for (const m of text.matchAll(SENTINEL)) {
+    const t = tokens[m[1]!.charCodeAt(0) - 0xe000]!;
+    if (!t.keep && isIdentifier(t)) {
+      ids.push(t.kind === 'str' ? t.value.slice(1, -1).trim() : t.value);
+    }
+  }
+  return ids;
+}
+
+function isIdentifier({ kind, value, before, after }: Token): boolean {
+  switch (kind) {
+    case 'uuid':
+    case 'email':
+    case 'hex':
+      return true;
+    case 'str': {
+      // Masked quoted values are often names or free text: only id-like ones count.
+      const inner = value.slice(1, -1).trim();
+      if (!inner || inner.length > 100 || /\s/.test(inner)) {
+        return false;
+      }
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(inner) || /^[\w.+-]+@[\w-]+\.[\w.-]+$/.test(inner)) {
+        return true;
+      }
+      if (/^\d+$/.test(inner)) {
+        return isIdentifier({ kind: 'n', value: inner, before, after, match: inner, keep: false });
+      }
+      return /\d/.test(inner) && /[a-z]/i.test(inner) && !TECH_TOKEN.test(inner) && !/^\d+(\.\d+)?\s*\w{0,3}$/.test(inner);
+    }
+    case 'id':
+      return !TECH_TOKEN.test(value) && !NODE_NAME.test(value) && !UNIT_AFTER.test(after) && !FIELD_BEFORE.test(before);
+    case 'n': {
+      if (value.includes('.') || UNIT_AFTER.test(after)) {
+        return false;
+      }
+      if (ID_KEYWORD.test(before)) {
+        return true;
+      }
+      if (NOT_ID_BEFORE.test(before) || (/^[1-5]\d\d$/.test(value) && HTTP_REASON_AFTER.test(after))) {
+        return false;
+      }
+      // Without a telling word before it, a number names something only when it is too long to be a count.
+      return value.length >= 4 && !/^(19|20)\d\d$/.test(value);
+    }
+    default:
+      return false; // url, time, host, duration, and kept status/error codes
+  }
+}
+
+/** Key of the item an error message is about (its identifiers joined by " · "), or null when it names none. */
+export function errorItem(message: string | null | undefined): string | null {
+  const ids = errorIdentifiers(message);
+  return ids.length ? ids.join(' · ').slice(0, 200) : null;
 }
 
 function metadataToJson(v: unknown): string | null {

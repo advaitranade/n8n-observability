@@ -64,7 +64,7 @@ describe('ingestion', () => {
       execution_id: '100',
       workflow_name: 'Orders Sync',
       failed_node: 'HTTP Request',
-      error_signature: 'Request failed with status code <n>',
+      error_signature: 'Request failed with status code 503', // the status code is the cause, so it is kept
       has_error_event: true,
       n8n_url: 'http://localhost:5678/workflow/wf1/executions/100',
     });
@@ -167,6 +167,10 @@ describe('read API', () => {
     expect(await ids('outcome_tag=high_tokens')).toEqual(['2']);
     expect(await ids(`error_signature=${encodeURIComponent('Item <n> not found')}`)).toEqual(['5', '4']);
     expect(await ids('q=NOT%20FOUND')).toEqual(['5', '4']);
+    expect(await ids(`error_signature=${encodeURIComponent('Item <n> not found')}&error_item=17`)).toEqual(['4']);
+    expect(await ids('error_item=1')).toEqual([]); // exact item, not a substring of 17
+    expect(await ids(`error_signature=${encodeURIComponent('Item <n> not found')}&failed_node=HTTP%20Request`)).toEqual(['5', '4']);
+    expect(await ids(`error_signature=${encodeURIComponent('Item <n> not found')}&failed_node=Other`)).toEqual([]);
     expect(await ids('q=50%25')).toEqual([]); // LIKE wildcards are escaped
     expect(await ids(`from=${t0 + 1000}&to=${t0 + 3000}`)).toEqual(['4', '3', '2']);
     expect(await ids('from=2025-12-20T10:00:03Z')).toEqual(['5', '4']);
@@ -192,8 +196,20 @@ describe('read API', () => {
       ])
     );
     expect(stats.error_groups).toEqual([
-      expect.objectContaining({ error_signature: 'Item <n> not found', count: 2, workflow_count: 2 }),
+      expect.objectContaining({
+        error_signature: 'Item <n> not found',
+        count: 2,
+        workflow_count: 2,
+        distinct_items: 2,
+        top_items: [
+          { item: '17', count: 1 },
+          { item: '99', count: 1 },
+        ],
+        peak_per_minute: 2,
+        unidentified_count: 0,
+      }),
     ]);
+    expect(stats.error_groups[0].first_seen).toBeLessThan(stats.error_groups[0].last_seen);
     expect(stats.workflows.find((w: { workflow_id: string }) => w.workflow_id === 'wf1')).toMatchObject({
       workflow_name: 'Orders Sync',
       count: 3,

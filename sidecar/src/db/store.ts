@@ -1,3 +1,4 @@
+import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import type { ExecutionFilters, ExecutionRow, Stats, TelemetryEvent, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
@@ -7,11 +8,27 @@ export interface Driver {
   dialect: Dialect;
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   exec(sql: string): Promise<void>;
+  /** Copies the whole database to a file next to it; returns its path, or null when not supported (Postgres, :memory:). */
+  backup?(label: string): Promise<string | null>;
   close(): Promise<void>;
+}
+
+/** What the startup recalculation of stored error signatures did. */
+export interface SignatureMigration {
+  from: number;
+  to: number;
+  scanned: number;
+  changed: number;
+  /** Table holding the previous signature of every changed row. */
+  backupTable: string | null;
+  /** Full copy of the SQLite database taken before rewriting. */
+  backupFile: string | null;
 }
 
 export interface Store {
   init(): Promise<void>;
+  /** Set by init() when stored signatures were recalculated for new grouping rules. */
+  signatureMigration?: SignatureMigration | null;
   upsert(ev: TelemetryEvent): Promise<ExecutionRow>;
   list(f: ExecutionFilters): Promise<{ items: ExecutionRow[]; total: number }>;
   getByExecutionId(executionId: string): Promise<ExecutionRow | null>;
@@ -104,6 +121,8 @@ function ddl(dialect: Dialect): string[] {
       captured_at BIGINT NOT NULL
     )`,
     'CREATE INDEX IF NOT EXISTS ix_webhook_payloads_ts ON webhook_payloads (ts)',
+    // Small key/value table for schema facts such as the rules version of the stored error signatures.
+    'CREATE TABLE IF NOT EXISTS sidecar_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   ];
 }
 
@@ -182,6 +201,22 @@ interface Where {
   params: unknown[];
 }
 
+/** "%value%" for LOWER(col) LIKE ? ESCAPE '\\', with LIKE wildcards in the value escaped. */
+function likePattern(value: string): string {
+  return `%${value.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/** Most distinct messages (or candidate rows, for the item filter) read per request. */
+const MAX_ITEM_SCAN = 20_000;
+
+type GroupDetails = Pick<
+  Stats['error_groups'][number],
+  'peak_per_minute' | 'distinct_items' | 'top_items' | 'unidentified_count' | 'items_sampled'
+>;
+/** Error groups are keyed by signature and failed node ("" when none). */
+const groupKey = (signature: unknown, node: unknown) => `${String(signature)}\u0000${node ? String(node) : ''}`;
+const emptyDetails = (): GroupDetails => ({ peak_per_minute: 0, distinct_items: null, top_items: [], unidentified_count: 0, items_sampled: false });
+
 function buildWhere(f: Partial<ExecutionFilters>): Where {
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -211,9 +246,15 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
     clauses.push('error_signature = ?');
     params.push(f.error_signature);
   }
+  if (f.failed_node === null || f.failed_node === '') {
+    clauses.push("(failed_node IS NULL OR failed_node = '')");
+  } else if (f.failed_node !== undefined) {
+    clauses.push('failed_node = ?');
+    params.push(f.failed_node);
+  }
   if (f.q) {
     // LOWER(...) LIKE keeps behaviour identical on SQLite (case-insensitive LIKE) and Postgres (case-sensitive).
-    const like = `%${f.q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const like = likePattern(f.q);
     const cols = ['execution_id', 'workflow_name', 'failed_node', 'error_message', 'outcome_tag'];
     clauses.push(`(${cols.map((c) => `LOWER(COALESCE(${c}, '')) LIKE ? ESCAPE '\\'`).join(' OR ')})`);
     params.push(...cols.map(() => like));
@@ -224,10 +265,61 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
 export class SqlStore implements Store {
   constructor(private readonly db: Driver) {}
 
+  signatureMigration: SignatureMigration | null = null;
+
   async init(): Promise<void> {
     for (const stmt of ddl(this.db.dialect)) {
       await this.db.exec(stmt);
     }
+    await this.migrateSignatures();
+  }
+
+  /**
+   * Error signatures are stored per row, so when the grouping rules change (SIGNATURE_VERSION) they are
+   * recalculated from error_message. Before any row is rewritten, the SQLite file is copied next to itself
+   * and the old signature of every changed row is saved in signature_backup_v<old version>. Safe to re-run:
+   * the version is only recorded once every row is updated, and the backup keeps the first value it saw.
+   */
+  private async migrateSignatures(): Promise<void> {
+    const [meta] = await this.db.query<{ value: string }>("SELECT value FROM sidecar_meta WHERE key = 'signature_version'");
+    const stored = meta ? Number(meta.value) : null;
+    if (stored === SIGNATURE_VERSION) {
+      return;
+    }
+    const from = stored ?? 1; // databases created before versioning hold version 1 signatures
+    const rows = await this.db.query<{ id: unknown; error_message: string | null; error_signature: string | null }>(
+      'SELECT id, error_message, error_signature FROM executions WHERE error_message IS NOT NULL OR error_signature IS NOT NULL'
+    );
+    const changes = rows
+      .map((r) => ({ id: Number(r.id), old: r.error_signature ?? null, next: errorSignature(r.error_message) }))
+      .filter((c) => c.old !== c.next);
+    let backupTable: string | null = null;
+    let backupFile: string | null = null;
+    if (changes.length) {
+      backupFile = this.db.backup ? await this.db.backup(`before-signatures-v${SIGNATURE_VERSION}`) : null;
+      backupTable = `signature_backup_v${from}`;
+      await this.db.exec(`CREATE TABLE IF NOT EXISTS ${backupTable} (id BIGINT PRIMARY KEY, error_signature TEXT, saved_at BIGINT NOT NULL)`);
+      const now = Date.now();
+      for (let i = 0; i < changes.length; i += 200) {
+        const chunk = changes.slice(i, i + 200);
+        await this.db.query(
+          `INSERT INTO ${backupTable} (id, error_signature, saved_at) VALUES ${chunk.map(() => '(?, ?, ?)').join(', ')}
+           ON CONFLICT (id) DO NOTHING`,
+          chunk.flatMap((c) => [c.id, c.old, now])
+        );
+        await this.db.query(
+          `UPDATE executions SET error_signature = CASE id ${chunk.map(() => 'WHEN ? THEN ?').join(' ')} END
+           WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          [...chunk.flatMap((c) => [c.id, c.next]), ...chunk.map((c) => c.id)]
+        );
+      }
+    }
+    await this.db.query(
+      `INSERT INTO sidecar_meta (key, value) VALUES ('signature_version', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [String(SIGNATURE_VERSION)]
+    );
+    this.signatureMigration = { from, to: SIGNATURE_VERSION, scanned: rows.length, changed: changes.length, backupTable, backupFile };
   }
 
   async upsert(ev: TelemetryEvent): Promise<ExecutionRow> {
@@ -265,6 +357,9 @@ export class SqlStore implements Store {
   }
 
   async list(f: ExecutionFilters): Promise<{ items: ExecutionRow[]; total: number }> {
+    if (f.error_item) {
+      return this.listByItem(f, f.error_item);
+    }
     const where = buildWhere(f);
     const [countRow] = await this.db.query<{ c: unknown }>(`SELECT COUNT(*) AS c FROM executions ${where.sql}`, where.params);
     const rows = await this.db.query(
@@ -272,6 +367,34 @@ export class SqlStore implements Store {
       [...where.params, f.limit, f.offset]
     );
     return { items: rows.map(toRow), total: Number(countRow?.c ?? 0) };
+  }
+
+  /**
+   * Executions whose error message names exactly this item. The item is derived from the stored message, so
+   * SQL only pre-filters (each identifier must appear in the message) and the exact match runs here.
+   */
+  private async listByItem(f: ExecutionFilters, item: string): Promise<{ items: ExecutionRow[]; total: number }> {
+    const where = buildWhere(f);
+    const parts = item.split(' · ').filter(Boolean);
+    const clauses = [where.sql || 'WHERE 1 = 1', ...parts.map(() => `LOWER(COALESCE(error_message, '')) LIKE ? ESCAPE '\\'`)];
+    const candidates = await this.db.query<{ id: unknown; error_message: string | null }>(
+      `SELECT id, error_message FROM executions ${clauses.join(' AND ')} ORDER BY ts DESC, id DESC LIMIT ${MAX_ITEM_SCAN}`,
+      [...where.params, ...parts.map(likePattern)]
+    );
+    const memo = new Map<string | null, string | null>();
+    const itemOf = (m: string | null) => {
+      if (!memo.has(m)) {
+        memo.set(m, errorItem(m));
+      }
+      return memo.get(m);
+    };
+    const ids = candidates.filter((c) => itemOf(c.error_message) === item).map((c) => Number(c.id));
+    const page = ids.slice(f.offset, f.offset + f.limit);
+    if (!page.length) {
+      return { items: [], total: ids.length };
+    }
+    const rows = await this.db.query(`SELECT * FROM executions WHERE id IN (${page.map(() => '?').join(', ')}) ORDER BY ts DESC, id DESC`, page);
+    return { items: rows.map(toRow), total: ids.length };
   }
 
   async getByExecutionId(executionId: string): Promise<ExecutionRow | null> {
@@ -305,10 +428,17 @@ export class SqlStore implements Store {
       w.params
     );
     const errorGroups = await this.db.query<Record<string, unknown>>(
-      `SELECT error_signature, MIN(error_message) AS sample_message, COUNT(*) AS count,
-              COUNT(DISTINCT workflow_id) AS workflow_count, MAX(ts) AS last_seen
+      // One group per cause and node: the same message from two nodes is two problems.
+      `SELECT error_signature, COALESCE(failed_node, '') AS node, MIN(error_message) AS sample_message, COUNT(*) AS count,
+              COUNT(DISTINCT workflow_id) AS workflow_count, MIN(ts) AS first_seen, MAX(ts) AS last_seen
        FROM executions ${and('error_signature IS NOT NULL')}
-       GROUP BY error_signature ORDER BY count DESC, last_seen DESC LIMIT 50`,
+       GROUP BY error_signature, COALESCE(failed_node, '') ORDER BY count DESC, last_seen DESC LIMIT 50`,
+      w.params
+    );
+
+    const details = await this.errorGroupDetails(
+      [...new Set(errorGroups.map((r) => String(r.error_signature)))],
+      and,
       w.params
     );
 
@@ -328,12 +458,72 @@ export class SqlStore implements Store {
       })),
       error_groups: errorGroups.map((r) => ({
         error_signature: String(r.error_signature),
+        failed_node: r.node ? String(r.node) : null,
         sample_message: (r.sample_message as string) ?? null,
         count: Number(r.count),
         workflow_count: Number(r.workflow_count),
+        first_seen: Number(r.first_seen),
         last_seen: Number(r.last_seen),
+        ...(details.get(groupKey(r.error_signature, r.node)) ?? emptyDetails()),
       })),
     };
+  }
+
+  /**
+   * Burst and blast radius per error group: the most failures in one minute, and the distinct items the
+   * messages name. Items come from the stored error_message, so this also covers rows recorded before it existed.
+   */
+  private async errorGroupDetails(signatures: string[], and: (cond: string) => string, whereParams: unknown[]): Promise<Map<string, GroupDetails>> {
+    const out = new Map<string, GroupDetails>();
+    if (!signatures.length) {
+      return out;
+    }
+    const w = and(`error_signature IN (${signatures.map(() => '?').join(', ')})`);
+    const params = [...whereParams, ...signatures];
+    // ts - ts % 60000 is the start of the minute on both SQLite and Postgres (integer BIGINT arithmetic).
+    const peaks = await this.db.query<Record<string, unknown>>(
+      `SELECT error_signature, node, MAX(c) AS peak FROM (
+         SELECT error_signature, COALESCE(failed_node, '') AS node, COUNT(*) AS c FROM executions ${w}
+         GROUP BY error_signature, COALESCE(failed_node, ''), ts - (ts % 60000)
+       ) per_minute GROUP BY error_signature, node`,
+      params
+    );
+    // One row per distinct message: 10 000 identical failures are a single row here.
+    const messages = await this.db.query<Record<string, unknown>>(
+      `SELECT error_signature, COALESCE(failed_node, '') AS node, error_message, COUNT(*) AS c FROM executions ${w}
+       GROUP BY error_signature, COALESCE(failed_node, ''), error_message ORDER BY c DESC LIMIT ${MAX_ITEM_SCAN + 1}`,
+      params
+    );
+    const sampled = messages.length > MAX_ITEM_SCAN;
+    const groups = new Map<string, { counts: Map<string, number>; unidentified: number }>();
+    for (const m of messages.slice(0, MAX_ITEM_SCAN)) {
+      const key = groupKey(m.error_signature, m.node);
+      let g = groups.get(key);
+      if (!g) {
+        g = { counts: new Map(), unidentified: 0 };
+        groups.set(key, g);
+      }
+      const item = errorItem(m.error_message as string | null);
+      const c = Number(m.c);
+      if (item === null) {
+        g.unidentified += c;
+      } else {
+        g.counts.set(item, (g.counts.get(item) ?? 0) + c);
+      }
+    }
+    const peakByKey = new Map(peaks.map((p) => [groupKey(p.error_signature, p.node), Number(p.peak)]));
+    for (const key of new Set([...peakByKey.keys(), ...groups.keys()])) {
+      const g = groups.get(key);
+      const ranked = [...(g?.counts ?? [])].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      out.set(key, {
+        peak_per_minute: peakByKey.get(key) ?? 0,
+        distinct_items: ranked.length ? ranked.length : null,
+        top_items: ranked.slice(0, 5).map(([item, count]) => ({ item, count })),
+        unidentified_count: g?.unidentified ?? 0,
+        items_sampled: sampled,
+      });
+    }
+    return out;
   }
 
   async prune(olderThanTs: number): Promise<number> {

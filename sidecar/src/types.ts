@@ -61,6 +61,10 @@ export interface ExecutionFilters {
   workflow?: string[];
   outcome_tag?: string[];
   error_signature?: string;
+  /** Exact failed node; null (or "") selects executions without one. */
+  failed_node?: string | null;
+  /** Affected item key from GET /api/stats error_groups[].top_items[].item (exact match). */
+  error_item?: string;
   q?: string;
   limit: number;
   offset: number;
@@ -80,10 +84,23 @@ export interface Stats {
   }>;
   error_groups: Array<{
     error_signature: string;
+    /** Groups are per signature and failed node; null when the failure has no node. */
+    failed_node: string | null;
     sample_message: string | null;
     count: number;
     workflow_count: number;
+    first_seen: number;
     last_seen: number;
+    /** Most failures of this group within one clock minute. */
+    peak_per_minute: number;
+    /** Distinct items named in the error messages (see errorItem); null when no message names one. */
+    distinct_items: number | null;
+    /** Up to 5 most affected items, most failures first. */
+    top_items: Array<{ item: string; count: number }>;
+    /** Failures whose message names no item. */
+    unidentified_count: number;
+    /** True when the group had too many distinct messages to read them all; item figures are then a lower bound. */
+    items_sampled: boolean;
   }>;
   total_tokens: number;
   avg_duration_ms: number | null;

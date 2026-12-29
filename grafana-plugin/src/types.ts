@@ -65,13 +65,7 @@ export interface Stats {
     avg_duration_ms: number | null;
     total_tokens: number;
   }>;
-  error_groups: Array<{
-    error_signature: string;
-    sample_message: string | null;
-    count: number;
-    workflow_count: number;
-    last_seen: number;
-  }>;
+  error_groups: ErrorGroup[];
 }
 
 export interface ItemsBlock {
@@ -131,6 +125,10 @@ export interface ExecutionQuery {
   workflow?: string[];
   outcome_tag?: string[];
   error_signature?: string;
+  /** Exact failed node; null selects executions without one. */
+  failed_node?: string | null;
+  /** Exact affected item, from ErrorGroup.top_items[].item. */
+  error_item?: string;
   q?: string;
   limit?: number;
   offset?: number;
@@ -152,4 +150,26 @@ export interface WebhookPayload {
   truncated: boolean;
   ts: number;
   captured_at: number;
+}
+
+/** One error group from GET /api/stats. Fields after last_seen are absent on older sidecars. */
+export interface ErrorGroup {
+  error_signature: string;
+  /** Groups are per signature and failed node; null when the failures have no node. Absent on older sidecars. */
+  failed_node?: string | null;
+  sample_message: string | null;
+  count: number;
+  workflow_count: number;
+  last_seen: number;
+  first_seen?: number;
+  /** Most failures of this group within one minute. */
+  peak_per_minute?: number;
+  /** Distinct items named in the messages; null when none names one. */
+  distinct_items?: number | null;
+  /** Up to 5 most affected items. */
+  top_items?: Array<{ item: string; count: number }>;
+  /** Failures whose message names no item. */
+  unidentified_count?: number;
+  /** Item figures are a lower bound (too many distinct messages to read them all). */
+  items_sampled?: boolean;
 }

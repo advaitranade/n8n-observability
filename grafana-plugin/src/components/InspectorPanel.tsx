@@ -8,6 +8,7 @@ import {
   formatDuration,
   formatNumber,
   formatTimestamp,
+  groupSummary,
   outcomeColor,
   sortRows,
   splitList,
@@ -18,6 +19,9 @@ import type { ExecutionList, ExecutionRow, InspectorOptions, Stats, ViewMode } f
 import { ExecutionDrawer } from './ExecutionDrawer';
 
 type Props = PanelProps<InspectorOptions>;
+
+/** Panel width (px) from which the error groups table also shows the example message column. */
+const WIDE_PANEL = 1400;
 
 const toOptions = (values: string[]): Array<ComboboxOption<string>> => values.map((v) => ({ label: v, value: v }));
 
@@ -47,6 +51,10 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   const [workflows, setWorkflows] = useState<string[]>([]);
   const [outcomes, setOutcomes] = useState<string[]>([]);
   const [signature, setSignature] = useState<string | undefined>();
+  const [item, setItem] = useState<string | undefined>();
+  // Failed node of the selected error group: undefined = no node filter, null = failures without a node.
+  const [node, setNode] = useState<string | null | undefined>();
+  const nodeKey = node === undefined ? 0 : [node];
   const [search, setSearch] = useState('');
   const q = useDebounced(search.trim(), 300);
   const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'ts', dir: 'desc' });
@@ -59,9 +67,9 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   const effectiveWorkflows = workflows.length ? workflows : fixedWorkflows;
 
   // Pagination is tied to the filter set: any filter/time change implicitly returns to page 1.
-  const filterKey = JSON.stringify([from, to, status, effectiveWorkflows, outcomes, signature, q, pageSize]);
+  const filterKey = JSON.stringify([from, to, status, effectiveWorkflows, outcomes, signature, nodeKey, item, q, pageSize]);
   // Uses the *raw* range ("now-24h") so a dashboard auto-refresh does not throw the user back to page 1.
-  const pageKey = JSON.stringify([String(timeRange.raw.from), String(timeRange.raw.to), status, effectiveWorkflows, outcomes, signature, q, pageSize]);
+  const pageKey = JSON.stringify([String(timeRange.raw.from), String(timeRange.raw.to), status, effectiveWorkflows, outcomes, signature, nodeKey, item, q, pageSize]);
   const [page, setPage] = useState<{ key: string; offset: number }>({ key: pageKey, offset: 0 });
   const offset = page.key === pageKey ? page.offset : 0;
   const setOffset = (o: number) => setPage({ key: pageKey, offset: o });
@@ -88,9 +96,21 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
 
   useEffect(() => {
     const ac = new AbortController();
-    const [f, t, st, wf, oc, sig, query, limit] = JSON.parse(filterKey) as [number, number, string[], string[], string[], string | undefined, string, number];
+    const [f, t, st, wf, oc, sig, nk, itm, query, limit] = JSON.parse(filterKey) as [
+      number,
+      number,
+      string[],
+      string[],
+      string[],
+      string | undefined,
+      0 | [string | null],
+      string | undefined,
+      string,
+      number,
+    ];
+    const failedNode = nk === 0 ? undefined : nk[0];
     Promise.all([
-      client.executions({ from: f, to: t, status: st, workflow: wf, outcome_tag: oc, error_signature: sig ?? undefined, q: query || undefined, limit, offset }, ac.signal),
+      client.executions({ from: f, to: t, status: st, workflow: wf, outcome_tag: oc, error_signature: sig ?? undefined, failed_node: failedNode, error_item: itm ?? undefined, q: query || undefined, limit, offset }, ac.signal),
       client.stats({ from: f, to: t, workflow: wf }, ac.signal),
     ])
       .then(([l, s]) => setResult({ key: requestKey, list: l, stats: s, error: null }))
@@ -120,10 +140,20 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
 
   const toggleSort = useCallback((key: SortKey) => {
     setSort((s) => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: key === 'workflow_name' ? 'asc' : 'desc' }));
-  }, []);
+  }, [setSort]);
 
   const errorCount = stats?.by_status.find((s) => s.status === 'error')?.count ?? 0;
-  const hasFilters = status.length || workflows.length || outcomes.length || signature || search;
+  const hasFilters = status.length || workflows.length || outcomes.length || signature || item || search;
+
+  // The example column only fits on wide panels; otherwise it moves into the pattern's tooltip.
+  const showExample = width >= WIDE_PANEL;
+
+  const drillDown = (sig: string, groupNode: string | null | undefined, it?: string) => {
+    setSignature(sig);
+    setNode(groupNode);
+    setItem(it);
+    setView('executions');
+  };
 
   const sortHeader = (key: SortKey, label: string, className?: string) => (
     <th className={cx(styles.th, styles.sortable, className)} onClick={() => toggleSort(key)} aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
@@ -190,6 +220,8 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
               setWorkflows([]);
               setOutcomes([]);
               setSignature(undefined);
+              setNode(undefined);
+              setItem(undefined);
               setSearch('');
             }}
           >
@@ -204,7 +236,27 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
       {signature && view === 'executions' && (
         <div className={styles.signatureChip}>
           <Icon name="layer-group" /> Error group: <code>{signature}</code>
-          <IconButton name="times" size="sm" tooltip="Remove error group filter" onClick={() => setSignature(undefined)} />
+          <IconButton
+            name="times"
+            size="sm"
+            tooltip="Remove error group filter"
+            onClick={() => {
+              setSignature(undefined);
+              setNode(undefined);
+              setItem(undefined);
+            }}
+          />
+          {node !== undefined && (
+            <>
+              <span>Node:</span> <code data-testid="node-filter">{node ?? '(none)'}</code>
+            </>
+          )}
+          {item && (
+            <>
+              <span>Item:</span> <code data-testid="item-filter">{item}</code>
+              <IconButton name="times" size="sm" tooltip="Remove item filter" onClick={() => setItem(undefined)} />
+            </>
+          )}
         </div>
       )}
 
@@ -278,37 +330,85 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
           <table className={styles.table}>
             <thead>
               <tr>
-                <th className={cx(styles.th, styles.grow)}>Error pattern</th>
-                <th className={styles.th}>Example</th>
-                <th className={cx(styles.th, styles.num)}>Count</th>
+                <th className={styles.th}>Error pattern</th>
+                {showExample && <th className={styles.th}>Example</th>}
+                <th className={styles.th}>Failures</th>
+                <th className={styles.th}>Top items</th>
                 <th className={cx(styles.th, styles.num)}>Workflows</th>
-                <th className={styles.th}>Last seen</th>
+                <th className={styles.th}>First / last seen</th>
               </tr>
             </thead>
             <tbody>
               {(stats?.error_groups ?? []).map((g) => (
                 <tr
-                  key={g.error_signature}
+                  key={`${g.error_signature}\u0000${g.failed_node ?? ''}`}
                   className={styles.row}
                   tabIndex={0}
                   data-testid="error-group-row"
-                  onClick={() => {
-                    setSignature(g.error_signature);
-                    setView('executions');
-                  }}
+                  onClick={() => drillDown(g.error_signature, g.failed_node)}
+                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && drillDown(g.error_signature, g.failed_node)}
                 >
-                  <td className={cx(styles.td, styles.mono, styles.errorCell)}>{g.error_signature}</td>
-                  <td className={cx(styles.td, styles.errorCell)}>{g.sample_message}</td>
-                  <td className={cx(styles.td, styles.num)}>
-                    <Badge text={formatNumber(g.count)} color="red" />
+                  <td className={cx(styles.td, styles.mono, styles.groupText)} data-testid="group-pattern">
+                    <Tooltip
+                      placement="top-start"
+                      content={
+                        <div className={styles.groupTooltip}>
+                          <div className={styles.mono}>{g.error_signature}</div>
+                          {g.sample_message && <div>Example: {g.sample_message}</div>}
+                        </div>
+                      }
+                    >
+                      <span>{g.error_signature}</span>
+                    </Tooltip>
+                    {g.failed_node !== undefined && (
+                      <div className={styles.groupNode} data-testid="group-node">
+                        {g.failed_node === null ? 'no failed node' : <>in {g.failed_node}</>}
+                      </div>
+                    )}
+                  </td>
+                  {showExample && <td className={cx(styles.td, styles.groupText)}>{g.sample_message}</td>}
+                  <td className={styles.td} data-testid="group-summary">
+                    {g.distinct_items === null ? (
+                      <Tooltip content="No message in this group names an item (order id, record id, email…), so items are not counted.">
+                        <span>{groupSummary(g)}</span>
+                      </Tooltip>
+                    ) : (
+                      groupSummary(g)
+                    )}
+                  </td>
+                  <td className={cx(styles.td, styles.itemsCell)}>
+                    {g.top_items?.length ? (
+                      <div className={styles.items}>
+                        {g.top_items.map((t) => (
+                          <button
+                            key={t.item}
+                            type="button"
+                            className={styles.itemChip}
+                            title={`Show executions for ${t.item}`}
+                            data-testid="group-item"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              drillDown(g.error_signature, g.failed_node, t.item);
+                            }}
+                          >
+                            {t.item} <span className={styles.itemCount}>×{formatNumber(t.count)}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td className={cx(styles.td, styles.num)}>{g.workflow_count}</td>
-                  <td className={cx(styles.td, styles.mono)}>{formatTimestamp(g.last_seen)}</td>
+                  <td className={cx(styles.td, styles.mono, styles.seen)} data-testid="group-seen">
+                    <div title="First seen">{g.first_seen === undefined ? '—' : formatTimestamp(g.first_seen)}</div>
+                    <div title="Last seen">{formatTimestamp(g.last_seen)}</div>
+                  </td>
                 </tr>
               ))}
               {!loading && (stats?.error_groups.length ?? 0) === 0 && !error && (
                 <tr>
-                  <td colSpan={5} className={styles.empty}>
+                  <td colSpan={showExample ? 6 : 5} className={styles.empty}>
                     No errors in this time range 🎉
                   </td>
                 </tr>
@@ -399,6 +499,26 @@ const getStyles = (theme: GrafanaTheme2) => ({
     '&:focus-visible': { outline: `2px solid ${theme.colors.primary.border}`, outlineOffset: -2 },
   }),
   rowSelected: css({ background: theme.colors.action.selected }),
+  groupText: css({ maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', color: theme.colors.text.secondary }),
+  groupNode: css({ fontFamily: theme.typography.fontFamily, fontSize: theme.typography.bodySmall.fontSize, color: theme.colors.text.disabled }),
+  groupTooltip: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(0.5), maxWidth: 480, wordBreak: 'break-word' }),
+  itemsCell: css({ whiteSpace: 'normal', minWidth: 80, maxWidth: 260 }),
+  items: css({ display: 'flex', gap: theme.spacing(0.5), flexWrap: 'wrap' }),
+  seen: css({ lineHeight: 1.4, color: theme.colors.text.secondary }),
+  itemChip: css({
+    fontFamily: theme.typography.fontFamilyMonospace,
+    fontSize: theme.typography.bodySmall.fontSize,
+    padding: theme.spacing(0, 0.75),
+    background: theme.colors.background.secondary,
+    color: theme.colors.text.primary,
+    border: `1px solid ${theme.colors.border.medium}`,
+    borderRadius: theme.shape.radius.pill,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    '&:hover': { borderColor: theme.colors.primary.border, background: theme.colors.action.hover },
+    '&:focus-visible': { outline: `2px solid ${theme.colors.primary.border}` },
+  }),
+  itemCount: css({ color: theme.colors.text.secondary }),
   empty: css({ padding: theme.spacing(4), textAlign: 'center', color: theme.colors.text.secondary, whiteSpace: 'normal' }),
   pager: css({ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: theme.spacing(1), fontSize: theme.typography.bodySmall.fontSize }),
 });

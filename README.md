@@ -72,7 +72,16 @@ If you run your own Grafana instead of the provisioned one, import the files in 
 ## What you get in Grafana
 
 - **Executions table**: execution id, workflow, status, outcome tag, failed node, error message, duration, tokens and timestamp. It follows the dashboard time range, sorts by column, filters by status, workflow, outcome and free text, and paginates.
-- **Error groups**: errors grouped by a normalized signature. Numbers, ids such as `D-412`, UUIDs, URLs, emails and quoted values are masked, so `order D-412` and `order E-999` land in one group. Click a group to filter its executions.
+- **Error groups**: one group per error cause and failed node, so the same message from two nodes counts as two problems. The cause is the first line of the error message with the values that change from run to run masked. The rules run in order:
+  1. URLs, emails, UUIDs, timestamps, IP addresses (with port) and hex ids are always masked.
+  2. Durations (`30000ms`, `30 seconds`) become `<duration>`.
+  3. Quoted **field, property and column names** are kept (`field "email"`, `reading 'name'`, `column "phone"`, `"email" is required`). Other quoted values are masked.
+  4. **HTTP status codes** are kept when the text around them says so (`status code 401`, `returned 503`, `404 Not Found`).
+  5. **Error codes** are kept: `ECONNREFUSED`, `SQLSTATE 23505`, `error code: 1062`, `E11000`, `ORA-00001`. Data codes such as zip or promo codes are not.
+  6. Remaining ids such as `D-412` become `<id>`, and remaining numbers become `<n>`.
+
+  When it's unclear whether a value is an id, it is masked. So `status code 401` and `status code 503`, or `field "email"` and `field "phone"`, stay separate, while `Order 1001 timed out after 30000ms` and `Order 1002 timed out after 30000ms` share a group. Click a group to filter its executions to that cause and node.
+  Each group shows whether one item keeps failing or many fail at once, for example `20 failures · 1 item` or `20 failures · 20 items · peak 20/min`. It also shows the top 5 items with their counts, and the first and last time the error was seen. Items are the identifiers the signature masks, such as order and record numbers, mixed ids like `D-412`, UUIDs, hex ids and emails. Durations, sizes, limits, positions, status codes, timestamps and URLs don't count. When no message names an item, the panel shows `—` instead of guessing. Click an item to filter the executions table to it. Items are read from the stored `error_message`, so rows recorded before this feature are covered too.
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
@@ -89,10 +98,10 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 | --- | --- | --- |
 | `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, …) are accepted. |
 | `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `outcome_tag`, `token_count`, `metadata_json`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
-| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `q`, `limit` (≤1000), `offset` |
+| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact item from `top_items`), `q`, `limit` (≤1000), `offset` |
 | `GET` | `/api/executions/:id` | One stored record |
 | `GET` | `/api/executions/:id/webhook` | The stored, redacted webhook request of an execution (404 when none was captured) |
-| `GET` | `/api/stats` | Totals, by status, by outcome, per workflow, error groups (`from`, `to`, `workflow`) |
+| `GET` | `/api/stats` | Totals, by status, by outcome, per workflow, error groups per signature and `failed_node` with `first_seen`, `last_seen`, `peak_per_minute`, `distinct_items` (`null` when no message names an item), `top_items`, `unidentified_count` (`from`, `to`, `workflow`) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
 | `GET` | `/health` | DB status, whether n8n is configured, enrichment queue length |
 
@@ -137,6 +146,13 @@ Postgres: set `DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemet
 ## Upgrading
 
 Change `N8N_VERSION` / `GRAFANA_VERSION` in `.env`. The plugin uses only public `@grafana/data` and `@grafana/ui` APIs and is loaded as an unsigned plugin through `GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS`. After changing `grafana-plugin/src/plugin.json`, restart Grafana.
+
+**Error signature rules.** Signatures are stored per row. When a new sidecar version changes the grouping rules, it recalculates them from `error_message` on startup and records the rules version in the `sidecar_meta` table. Before any row is rewritten, it saves two backups:
+
+- the old signature of every changed row, in a `signature_backup_v<old version>` table (SQLite and Postgres);
+- on SQLite, a full copy of the database next to it: `telemetry.db.bak-before-signatures-v<new>-<timestamp>`.
+
+The sidecar logs `recalculated stored error signatures` with the counts. On Postgres, take a `pg_dump` before upgrading if you want a full backup.
 
 > **Image note.** The compose file uses `grafana/grafana`, which *is* the stock OSS edition. The legacy `grafana/grafana-oss`
 > repository stops at 13.0.2, below the plugin's `grafanaDependency` (`>=13.2.0`, from the current create-plugin scaffold).

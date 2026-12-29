@@ -1,5 +1,5 @@
 import type { BadgeColor } from '@grafana/ui';
-import type { WebhookPayload } from './types';
+import type { ErrorGroup, WebhookPayload } from './types';
 
 export const STATUS_OPTIONS = ['success', 'error', 'running', 'waiting', 'canceled', 'crashed', 'unknown'];
 
@@ -121,4 +121,21 @@ export function sortRows<T extends Record<SortKey, unknown>>(rows: T[], key: Sor
 /** The request to replay a workflow with: what a re-test needs, without sidecar bookkeeping. */
 export function replayableRequest(p: WebhookPayload) {
   return { method: p.method, url: p.webhook_url, headers: p.headers, query: p.query, params: p.params, body: p.body };
+}
+
+const plural = (n: number, one: string, many: string) => `${formatNumber(n)} ${n === 1 ? one : many}`;
+
+/**
+ * "20 failures · 1 item" (one item failing repeatedly) or "20 failures · 20 items · peak 20/min" (many at once).
+ * The item count is "—" when no message names an item; the peak is shown when more than one failure shared a minute.
+ */
+export function groupSummary(g: ErrorGroup): string {
+  const parts = [plural(g.count, 'failure', 'failures')];
+  if (g.distinct_items !== undefined) {
+    parts.push(g.distinct_items === null ? '—' : `${plural(g.distinct_items, 'item', 'items')}${g.items_sampled ? '+' : ''}`);
+  }
+  if ((g.peak_per_minute ?? 0) > 1) {
+    parts.push(`peak ${formatNumber(g.peak_per_minute!)}/min`);
+  }
+  return parts.join(' · ');
 }

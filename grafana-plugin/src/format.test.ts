@@ -1,4 +1,4 @@
-import { formatDuration, formatNumber, n8nLink, outcomeColor, shortNodeType, sortRows, splitList, statusColor } from './format';
+import { formatDuration, formatNumber, groupSummary, n8nLink, outcomeColor, shortNodeType, sortRows, splitList, statusColor } from './format';
 import { buildQueryString } from './api';
 
 describe('format helpers', () => {
@@ -56,5 +56,18 @@ describe('format helpers', () => {
   it('builds query strings', () => {
     expect(buildQueryString({ a: 1, b: ['x', 'y'], c: undefined, d: '', e: [] })).toBe('?a=1&b=x%2Cy');
     expect(buildQueryString({})).toBe('');
+  });
+});
+
+describe('groupSummary', () => {
+  const base = { error_signature: 's', sample_message: null, workflow_count: 1, last_seen: 0 };
+  it('tells one item failing repeatedly from many failing together', () => {
+    expect(groupSummary({ ...base, count: 20, distinct_items: 1, peak_per_minute: 1 })).toBe('20 failures · 1 item');
+    expect(groupSummary({ ...base, count: 20, distinct_items: 20, peak_per_minute: 20 })).toBe('20 failures · 20 items · peak 20/min');
+    expect(groupSummary({ ...base, count: 3, distinct_items: null, peak_per_minute: 1 })).toBe('3 failures · —');
+    expect(groupSummary({ ...base, count: 5000, distinct_items: 20000, items_sampled: true, peak_per_minute: 1 })).toMatch(/items\+$/);
+  });
+  it('degrades to the count on sidecars without item data', () => {
+    expect(groupSummary({ ...base, count: 1 })).toBe('1 failure');
   });
 });

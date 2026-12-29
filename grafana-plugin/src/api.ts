@@ -74,7 +74,13 @@ export class SidecarClient {
   }
 
   executions(q: ExecutionQuery, signal?: AbortSignal): Promise<ExecutionList> {
-    return this.get(`/api/executions${buildQueryString({ ...q })}`, signal);
+    const { failed_node, ...rest } = q;
+    let qs = buildQueryString({ ...rest });
+    if (failed_node !== undefined) {
+      // an empty value selects executions without a failed node, so it is sent even when null
+      qs += `${qs ? '&' : '?'}failed_node=${encodeURIComponent(failed_node ?? '')}`;
+    }
+    return this.get(`/api/executions${qs}`, signal);
   }
 
   stats(q: Pick<ExecutionQuery, 'from' | 'to' | 'workflow'>, signal?: AbortSignal): Promise<Stats> {

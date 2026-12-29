@@ -73,6 +73,8 @@ const listQuerySchema = {
     workflow: { type: 'string' },
     outcome_tag: { type: 'string' },
     error_signature: { type: 'string', maxLength: 300 },
+    error_item: { type: 'string', maxLength: 200 },
+    failed_node: { type: 'string', maxLength: 300 },
     q: { type: 'string', maxLength: 200 },
     limit: { type: 'integer', minimum: 1, maximum: 1000, default: 200 },
     offset: { type: 'integer', minimum: 0, default: 0 },
@@ -224,6 +226,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         workflow: csv(q.workflow),
         outcome_tag: csv(q.outcome_tag),
         error_signature: typeof q.error_signature === 'string' && q.error_signature ? q.error_signature : undefined,
+        error_item: typeof q.error_item === 'string' && q.error_item ? q.error_item : undefined,
+        // "failed_node=" (empty) selects executions without a failed node
+        failed_node: typeof q.failed_node === 'string' ? q.failed_node || null : undefined,
         q: typeof q.q === 'string' && q.q.trim() ? q.q.trim() : undefined,
         limit: Number(q.limit ?? 200),
         offset: Number(q.offset ?? 0),

@@ -7,7 +7,8 @@ import { SqlStore, type Driver, type Store } from './store.js';
 export type { Store } from './store.js';
 
 export function sqliteDriver(file: string): Driver {
-  if (file !== ':memory:') {
+  const memory = file === ':memory:';
+  if (!memory) {
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
   }
   const db = new Database(file);
@@ -26,6 +27,15 @@ export function sqliteDriver(file: string): Driver {
     },
     async exec(sql: string) {
       db.exec(sql);
+    },
+    async backup(label: string) {
+      if (memory) {
+        return null;
+      }
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
+      const dest = `${path.resolve(file)}.bak-${label}-${stamp}`;
+      await db.backup(dest);
+      return dest;
     },
     async close() {
       db.close();

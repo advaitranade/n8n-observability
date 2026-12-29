@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   ValidationError,
+  errorIdentifiers,
+  errorItem,
   errorSignature,
   normalizeErrorPayload,
   normalizeRunPayload,
@@ -119,9 +121,98 @@ describe('helpers', () => {
     expect(errorSignature('Payment API returned 503 for order D-412 [line 2]')).toBe(
       errorSignature('Payment API returned 503 for order E-999 [line 2]')
     );
-    expect(errorSignature('Payment API returned 503 for order D-412 [line 2]')).toBe('Payment API returned <n> for order <id> [line <n>]');
+    expect(errorSignature('Payment API returned 503 for order D-412 [line 2]')).toBe('Payment API returned 503 for order <id> [line <n>]');
     expect(errorSignature('user_8f3a missing scope')).toBe('<id> missing scope');
     expect(errorSignature(null)).toBeNull();
+  });
+
+  it('extracts the identifiers errorSignature replaces, but not durations, sizes or status codes', () => {
+    expect(errorIdentifiers('Payment API returned 503 for order D-412 [line 2]')).toEqual(['D-412']);
+    expect(errorIdentifiers('Item 42 not found at https://api.x.com/v1/items/42 (id 3f2b8c1e-1111-4222-8333-944455556666)')).toEqual([
+      '42',
+      '3f2b8c1e-1111-4222-8333-944455556666',
+    ]);
+    expect(errorIdentifiers('Order 123456 not found')).toEqual(['123456']);
+    expect(errorIdentifiers("Customer 'CUS-0042' does not exist")).toEqual(['CUS-0042']);
+    expect(errorIdentifiers('Invalid email jane@example.com for contact 5521')).toEqual(['jane@example.com', '5521']);
+    expect(errorIdentifiers('Order "A-77" for item #12 failed')).toEqual(['A-77', '12']);
+    expect(errorIdentifiers('user_8f3a missing scope')).toEqual(['user_8f3a']);
+    expect(errorItem('Order "A-77" for item #12 failed')).toBe('A-77 · 12');
+
+    for (const noId of [
+      'Request failed with status code 404',
+      '404 Not Found',
+      'timeout of 30000ms exceeded',
+      'Timed out after 30 seconds',
+      'Rate limit of 100 requests per minute exceeded, retry after 60s',
+      'Payload too large: 2048 bytes > 1024',
+      'Model gpt-4o returned 429 Too Many Requests',
+      'Execution failed at 2025-12-20T10:00:00Z',
+      'The resource "users" is missing',
+      "Cannot read properties of undefined (reading 'name')",
+      'Error in node HTTP Request1 on line 3',
+    ]) {
+      expect(errorIdentifiers(noId), noId).toEqual([]);
+      expect(errorItem(noId)).toBeNull();
+    }
+    expect(errorIdentifiers(null)).toEqual([]);
+  });
+
+  describe('signature rules keep the cause and mask what changes per run', () => {
+    it('keeps HTTP status codes: 401 and 503 are different causes', () => {
+      const a = errorSignature('Request failed with status code 401');
+      const b = errorSignature('Request failed with status code 503');
+      expect(a).toBe('Request failed with status code 401');
+      expect(b).toBe('Request failed with status code 503');
+      expect(a).not.toBe(b);
+      expect(errorSignature('404 Not Found')).toBe('404 Not Found');
+      expect(errorSignature('Model gpt-4o returned 429 Too Many Requests')).toBe('Model <id> returned 429 Too Many Requests');
+      // a 3-digit number that is a record id stays masked
+      expect(errorSignature('Item 404 not found')).toBe('Item <n> not found');
+      expect(errorSignature('Order D-404 Not Found')).toBe('Order <id> Not Found');
+    });
+
+    it('keeps quoted field names: "email" and "phone" are different causes', () => {
+      const email = errorSignature('Missing required field "email"');
+      const phone = errorSignature('Missing required field "phone"');
+      expect(email).toBe('Missing required field "email"');
+      expect(phone).toBe('Missing required field "phone"');
+      expect(email).not.toBe(phone);
+      expect(errorSignature('"email" is required')).not.toBe(errorSignature('"phone" is required'));
+      expect(errorSignature("Cannot read properties of undefined (reading 'name')")).toBe("Cannot read properties of undefined (reading 'name')");
+      expect(errorSignature('null value in column "phone" of relation "contacts" violates not-null constraint')).toBe(
+        'null value in column "phone" of relation "contacts" violates not-null constraint'
+      );
+      expect(errorSignature('Unknown column `email` in field list')).toBe('Unknown column `email` in field list');
+    });
+
+    it('keeps error codes', () => {
+      expect(errorSignature('connect ECONNREFUSED 127.0.0.1:5432')).toBe('connect ECONNREFUSED <host>');
+      expect(errorSignature('duplicate key value violates unique constraint "users_email_key" (SQLSTATE 23505)')).toBe(
+        'duplicate key value violates unique constraint "users_email_key" (SQLSTATE 23505)'
+      );
+      expect(errorSignature('error code: 23505')).not.toBe(errorSignature('error code: 40001'));
+      expect(errorSignature('E11000 duplicate key error')).toBe('E11000 duplicate key error');
+      expect(errorSignature('ORA-00001: unique constraint violated')).toBe('ORA-00001: unique constraint violated');
+      // codes that are per-record data stay masked
+      expect(errorSignature('Invalid zip code 90210')).toBe('Invalid zip code <n>');
+    });
+
+    it('masks what changes per run: two order ids with the same timeout stay one group', () => {
+      const a = errorSignature('Order 1001 timed out after 30000ms');
+      const b = errorSignature('Order 1002 timed out after 30000ms');
+      expect(a).toBe('Order <n> timed out after <duration>');
+      expect(b).toBe(a);
+      expect(errorSignature('Order 1003 timed out after 45 seconds')).toBe(a);
+      expect(errorSignature('Invalid email jane@example.com at 2025-12-20T10:00:00Z')).toBe('Invalid email <email> at <time>');
+      expect(errorSignature('Customer "CUS-0042" not found')).toBe('Customer "<str>" not found');
+      expect(errorSignature("Customer 'Acme Corp' does not exist")).toBe("Customer '<str>' does not exist");
+      // unclear quoted values are masked: a resource name is not a field name
+      expect(errorSignature('The resource "users" is missing')).toBe(errorSignature('The resource "orders" is missing'));
+      expect(errorSignature("The 'DocuSeal' node has issues:")).toBe("The '<str>' node has issues:");
+      // apostrophes are not quotes
+      expect(errorSignature("can't find 'x' in list")).toBe("can't find '<str>' in list");
+    });
   });
 
   it('normalizes statuses and tags', () => {

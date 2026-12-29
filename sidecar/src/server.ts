@@ -13,6 +13,9 @@ async function main() {
     { db: config.databaseUrl ? 'postgres' : `sqlite:${config.sqlitePath}`, n8n: config.n8nBaseUrl ?? null, n8nConfigured: n8n.configured },
     'starting n8n telemetry sidecar'
   );
+  if (store.signatureMigration?.changed) {
+    app.log.info(store.signatureMigration, 'recalculated stored error signatures for the new grouping rules');
+  }
   if (!config.ingestToken) {
     app.log.warn('INGEST_TOKEN is not set: /ingest/* accepts unauthenticated requests');
   }
