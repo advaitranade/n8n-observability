@@ -18,7 +18,7 @@ const n8n = createN8nClient({ baseUrl: config.n8nBaseUrl, apiKey: config.n8nApiK
 try {
   const r = await runBackfill(store, n8n, { days, includeManual: args.includes('--include-manual'),
     webhookData: args.includes('--webhook-data'),
-    webhookMaxBodyBytes: config.webhookMaxBodyBytes, correlationPaths: config.correlationIdPaths, log: (m) => console.log(m) });
+    webhookMaxBodyBytes: config.webhookMaxBodyBytes, correlationPaths: config.correlationIdPaths, maskFields: config.maskFields, log: (m) => console.log(m) });
   console.log(JSON.stringify({ days, ...r }));
 } finally {
   await store.close();

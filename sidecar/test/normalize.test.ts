@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ValidationError,
   errorIdentifiers,
+  errorCodeOf,
   errorItem,
   errorSignature,
   normalizeErrorPayload,
@@ -72,8 +73,8 @@ describe('normalizeErrorPayload', () => {
       workflow: { id: 'w' },
     });
     expect(ev).toMatchObject({ error_message: 'The resource you are requesting could not be found', error_description: 'The model `gpt-5-mini` has been deprecated' });
-    // the group is still keyed by the message only
-    expect(ev.error_signature).toBe('The resource you are requesting could not be found');
+    // the cause is part of the group, masked like the message
+    expect(ev.error_signature).toBe('The resource you are requesting could not be found — The model `<str>` has been deprecated');
     // no duplicate when the description is all there is
     expect(normalizeErrorPayload({ execution: { id: '1', error: { description: 'Only this' } }, workflow: { id: 'w' } })).toMatchObject({ error_message: 'Only this', error_description: null });
   });
@@ -256,5 +257,51 @@ describe('normalizeN8nExecution', () => {
       outcome_tag: null,
       duration_ms: 250,
     });
+  });
+});
+
+describe('signatures with the error description and code', () => {
+  const NOT_FOUND = 'The resource you are requesting could not be found';
+  const sig = (description?: string | null, code?: string | null, message = NOT_FOUND) => errorSignature(message, description, code);
+
+  it('keeps the same short message with different causes apart, and the same cause together', () => {
+    const deprecated = sig('The model `gpt-5-mini` has been deprecated');
+    const missing = sig('No workflow with id 4321 exists');
+    expect(new Set([deprecated, missing, sig(null)]).size).toBe(3);
+    // run-specific values in the description are masked by the same rules
+    expect(sig('The model `gpt-4o` has been deprecated')).toBe(deprecated);
+    expect(missing).toBe(`${NOT_FOUND} — No workflow with id <n> exists`);
+    expect(sig('No workflow with id 9 exists')).toBe(missing);
+    // only the first line, and nothing added when it repeats the message
+    expect(sig('The model `x` has been deprecated\nat line 4 of 9')).toBe(deprecated);
+    expect(sig(NOT_FOUND)).toBe(NOT_FOUND);
+    expect(sig('')).toBe(NOT_FOUND);
+  });
+
+  it('adds the error code, kept or masked like a code in a message', () => {
+    expect(sig(null, '404')).toBe(`${NOT_FOUND} (code 404)`);
+    expect(sig(null, '500')).not.toBe(sig(null, '404'));
+    expect(sig(null, 'ECONNREFUSED', 'connect failed')).toBe('connect failed (code ECONNREFUSED)');
+    expect(sig(null, '23505', 'duplicate key value violates unique constraint')).toBe('duplicate key value violates unique constraint (code 23505)');
+    // a value that changes every run is masked, so runs still group
+    expect(sig(null, '8f3a9b2c1d4e5f60a7b8c9d0')).toBe(sig(null, 'aa3a9b2c1d4e5f60a7b8c9ff'));
+    // not repeated when the message already names it
+    expect(sig(null, '503', 'Request failed with status code 503')).toBe('Request failed with status code 503');
+    expect(sig(null, 'ECONNREFUSED', 'connect ECONNREFUSED <host>')).toBe('connect ECONNREFUSED <host>');
+    // message, description and code together
+    expect(sig('The model `gpt-5-mini` has been deprecated', '404')).toBe(`${NOT_FOUND} — The model \`<str>\` has been deprecated (code 404)`);
+  });
+
+  it('reads the code from n8n errors and from workflow payloads', () => {
+    expect(errorCodeOf({ httpCode: '404', message: 'x' })).toBe('404');
+    expect(errorCodeOf({ code: 'ECONNREFUSED' })).toBe('ECONNREFUSED');
+    expect(errorCodeOf({ cause: { code: 'ETIMEDOUT' } })).toBe('ETIMEDOUT');
+    expect(errorCodeOf({ code: 'not a code at all' })).toBeNull();
+    expect(errorCodeOf({ message: 'no code' })).toBeNull();
+    const fromTrigger = normalizeErrorPayload({ execution: { id: '1', error: { message: NOT_FOUND, httpCode: '404' } }, workflow: { id: 'w' } });
+    expect(fromTrigger).toMatchObject({ error_code: '404', error_signature: `${NOT_FOUND} (code 404)` });
+    const sent = normalizeRunPayload({ workflow_id: 'w', execution_id: '2', status: 'error', error_message: 'Payment failed', error_code: 'card_declined' }, { highTokenThreshold: 1 });
+    expect(sent).toMatchObject({ error_code: 'card_declined', error_signature: 'Payment failed (code card_declined)' });
+    expect(normalizeRunPayload({ workflow_id: 'w', execution_id: '3', error_message: 'x', error_code: 'has spaces' }, { highTokenThreshold: 1 }).error_code).toBeNull();
   });
 });

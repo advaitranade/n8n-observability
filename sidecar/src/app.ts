@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { Alerter } from './alerts.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import type { Config } from './config.js';
@@ -16,6 +17,9 @@ export interface AppDeps {
   store: Store;
   n8n: N8nClient;
   logger?: boolean | object;
+  /** For tests: how alerts are sent, and how often due alerts are looked for. */
+  alertFetch?: typeof fetch;
+  alertPollMs?: number;
 }
 
 const MAX_BATCH = 500;
@@ -79,11 +83,32 @@ const listQuerySchema = {
     failed_node: { type: 'string', maxLength: 300 },
     correlation_id: { type: 'string', maxLength: 200 },
     empty_result: { type: 'boolean' },
+    reviewed: { type: 'boolean' },
+    review_verdict: { type: 'string', enum: ['good', 'bad'] },
     q: { type: 'string', maxLength: 200 },
     limit: { type: 'integer', minimum: 1, maximum: 1000, default: 200 },
     offset: { type: 'integer', minimum: 0, default: 0 },
   },
 } as const;
+
+const reviewBodySchema = {
+  type: 'object',
+  required: ['node_name', 'run_index'],
+  additionalProperties: false,
+  properties: {
+    node_name: { type: 'string', minLength: 1, maxLength: 512 },
+    run_index: { type: 'integer', minimum: 0, maximum: 100000 },
+    verdict: { anyOf: [{ type: 'string', enum: ['good', 'bad'] }, { type: 'null' }] },
+    corrected_answer: { anyOf: [{ type: 'string', maxLength: 50000 }, { type: 'null' }] },
+    note: { anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'null' }] },
+    // What the drawer showed; used only when n8n no longer has the execution data.
+    prompt: { anyOf: [{ type: 'string', maxLength: 200000 }, { type: 'null' }] },
+    answer: { anyOf: [{ type: 'string', maxLength: 200000 }, { type: 'null' }] },
+    model: { anyOf: [{ type: 'string', maxLength: 200 }, { type: 'null' }] },
+  },
+} as const;
+
+const textOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
 
 const ingestBodySchema = {
   anyOf: [
@@ -112,6 +137,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       captureWebhookData: config.captureWebhookData,
       webhookMaxBodyBytes: config.webhookMaxBodyBytes,
       correlationPaths: config.correlationIdPaths,
+      maskFields: config.maskFields,
       emptyResultCheck: config.emptyResultCheck,
       resultWorkflows: config.emptyResultWorkflows,
       tokenCountCheck: config.tokenCountCheck,
@@ -128,12 +154,25 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     app.log
   );
   let tokenBackfill: NodeJS.Timeout | undefined;
+  const alerter = config.alertWebhookUrl
+    ? new Alerter(store, {
+        url: config.alertWebhookUrl,
+        token: config.alertWebhookToken,
+        maskFields: config.maskFields,
+        dashboardUrl: config.alertDashboardUrl,
+        fetchImpl: deps.alertFetch,
+        pollMs: deps.alertPollMs,
+        log: app.log,
+      })
+    : null;
   app.addHook('onClose', async () => {
     clearTimeout(tokenBackfill);
     missedRuns.stop();
+    alerter?.stop();
     enricher.close();
   });
   app.addHook('onReady', async () => missedRuns.start());
+  app.addHook('onReady', async () => alerter?.start());
   // Token counts for stored runs n8n still has; in the background so startup is not held up.
   app.addHook('onReady', async () => {
     if (!enricher.enabled) {
@@ -163,7 +202,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   await app.register(cors, {
     origin: config.corsOrigins === '*' ? true : config.corsOrigins,
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Read-Token', 'X-Ingest-Token'],
     maxAge: 600,
   });
@@ -196,12 +235,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       health: 'GET /health',
       ingest_error: 'POST /ingest/error',
       ingest_run: 'POST /ingest/run',
-      executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&error_signature=&failed_node=&error_item=&correlation_id=&empty_result=true&q=&limit=&offset=',
+      executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&error_signature=&failed_node=&error_item=&correlation_id=&empty_result=true&reviewed=true&review_verdict=good|bad&q=&limit=&offset=',
       execution: 'GET /api/executions/:executionId',
       webhook_data: 'GET /api/executions/:executionId/webhook',
       stats: 'GET /api/stats?from=&to=&workflow=&all_runs=true',
       daily_totals: 'GET /api/stats/daily?from=&to=&workflow=',
       n8n_execution: 'GET /api/n8n/execution/:executionId',
+      reviews: 'GET|PUT|DELETE /api/executions/:executionId/reviews',
+      error_group_state: 'GET|PUT /api/error-groups/state',
     },
   }));
 
@@ -278,6 +319,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         failed_node: typeof q.failed_node === 'string' ? q.failed_node || null : undefined,
         correlation_id: typeof q.correlation_id === 'string' && q.correlation_id ? q.correlation_id : undefined,
         empty_result: q.empty_result === true ? true : undefined,
+        reviewed: typeof q.reviewed === 'boolean' ? q.reviewed : undefined,
+        review_verdict: q.review_verdict === 'good' || q.review_verdict === 'bad' ? q.review_verdict : undefined,
         q: typeof q.q === 'string' && q.q.trim() ? q.q.trim() : undefined,
         limit: Number(q.limit ?? 200),
         offset: Number(q.offset ?? 0),
@@ -333,6 +376,19 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       }
     );
 
+    const loadInspection = async (id: string) => {
+      const execution = await n8n.getExecution(id);
+      const workflowId = execution.workflowId !== undefined && execution.workflowId !== null ? String(execution.workflowId) : null;
+      // The public API response may not embed workflowData; fetch it (best effort) for node types & models.
+      const workflow = execution.workflowData || !workflowId ? null : await n8n.getWorkflow(workflowId);
+      const inspection = inspectExecution(execution, {
+        maxItemsPerNode: config.maxItemsPerNode,
+        workflow,
+        n8nUrl: n8nExecutionUrl(config.n8nPublicUrl, workflowId, id),
+      });
+      return { execution, inspection };
+    };
+
     // Server-side proxy: the n8n API key never leaves this process.
     api.get(
       '/api/n8n/execution/:id',
@@ -343,19 +399,127 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         if (!SAFE_ID.test(id)) {
           throw new ValidationError('Invalid execution id');
         }
-        const execution = await n8n.getExecution(id);
-        const workflowId = execution.workflowId !== undefined && execution.workflowId !== null ? String(execution.workflowId) : null;
-        // The public API response may not embed workflowData; fetch it (best effort) for node types & models.
-        const workflow = execution.workflowData || !workflowId ? null : await n8n.getWorkflow(workflowId);
-        const inspection = inspectExecution(execution, {
-          maxItemsPerNode: config.maxItemsPerNode,
-          workflow,
-          n8nUrl: n8nExecutionUrl(config.n8nPublicUrl, workflowId, id),
-        });
+        const { execution, inspection } = await loadInspection(id);
         if (!inspection.execution.workflow_name) {
           inspection.execution.workflow_name = (await store.getByExecutionId(id))?.workflow_name ?? null;
         }
         return raw ? { ...inspection, raw: execution } : inspection;
+      }
+    );
+
+    // Error groups: mark one fixed (its next failure reopens it, with an alert), or open again.
+    api.get('/api/error-groups/state', async () => ({ alerts: Boolean(alerter), items: await store.groupStates() }));
+    api.put(
+      '/api/error-groups/state',
+      {
+        schema: {
+          body: {
+            type: 'object',
+            required: ['error_signature', 'fixed'],
+            additionalProperties: false,
+            properties: {
+              error_signature: { type: 'string', minLength: 1, maxLength: 300 },
+              failed_node: { anyOf: [{ type: 'string', maxLength: 512 }, { type: 'null' }] },
+              fixed: { type: 'boolean' },
+            },
+          },
+        },
+      },
+      async (req, reply) => {
+        const b = req.body as { error_signature: string; failed_node?: string | null; fixed: boolean };
+        const state = await store.setGroupFixed(b.error_signature, b.failed_node || null, b.fixed);
+        if (!state) {
+          return reply.code(404).send({ error: 'not_found', message: 'No such error group' });
+        }
+        return state;
+      }
+    );
+
+    // Reviews of AI answers. A review keeps a copy of the prompt and answer, and keeps its run, until deleted.
+    const reviewRun = async (id: string, reply: FastifyReply) => {
+      if (!SAFE_ID.test(id)) {
+        throw new ValidationError('Invalid execution id');
+      }
+      const row = await store.getByExecutionId(id);
+      if (!row) {
+        reply.code(404).send({ error: 'not_found', message: 'The sidecar has no record of this run' });
+      }
+      return row;
+    };
+
+    api.get('/api/executions/:id/reviews', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!(await reviewRun(id, reply))) {
+        return reply;
+      }
+      return { items: await store.reviews(id) };
+    });
+
+    api.put('/api/executions/:id/reviews', { schema: { body: reviewBodySchema } }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!(await reviewRun(id, reply))) {
+        return reply;
+      }
+      const b = req.body as Record<string, unknown>;
+      const node_name = String(b.node_name);
+      const run_index = Number(b.run_index);
+      const verdict = b.verdict === 'good' || b.verdict === 'bad' ? b.verdict : null;
+      const corrected_answer = textOrNull(b.corrected_answer);
+      const note = textOrNull(b.note);
+      if (!verdict && !corrected_answer && !note) {
+        throw new ValidationError('Mark the answer good or bad, or add a corrected answer or a note (to remove a review, delete it)');
+      }
+      // The prompt and answer come from n8n's own data when it still has the run; what the drawer showed is
+      // only a fallback. Once saved, they are not replaced.
+      let llm: { prompt: string | null; response: string | null; model: string | null } | null = null;
+      let fromN8n = false;
+      if (n8n.configured) {
+        try {
+          const node = (await loadInspection(id)).inspection.nodes.find((n) => n.name === node_name && n.run_index === run_index);
+          if (!node?.llm) {
+            throw new ValidationError(`No AI answer at node "${node_name}" (run ${run_index}) in this run`);
+          }
+          llm = node.llm;
+          fromN8n = true;
+        } catch (err) {
+          if (err instanceof ValidationError || !(err instanceof UpstreamError)) {
+            throw err;
+          }
+          // n8n no longer has the run (or cannot be reached): fall back to what the drawer showed
+        }
+      }
+      const review = await store.saveReview({
+        execution_id: id,
+        node_name,
+        run_index,
+        verdict,
+        corrected_answer,
+        note,
+        prompt: fromN8n ? (llm?.prompt ?? null) : textOrNull(b.prompt),
+        answer: fromN8n ? (llm?.response ?? null) : textOrNull(b.answer),
+        model: fromN8n ? (llm?.model ?? null) : textOrNull(b.model),
+      });
+      return review;
+    });
+
+    api.delete(
+      '/api/executions/:id/reviews',
+      {
+        schema: {
+          querystring: { type: 'object', properties: { node_name: { type: 'string', minLength: 1, maxLength: 512 }, run_index: { type: 'integer', minimum: 0 } } },
+        },
+      },
+      async (req, reply) => {
+        const { id } = req.params as { id: string };
+        if (!(await reviewRun(id, reply))) {
+          return reply;
+        }
+        const q = req.query as { node_name?: string; run_index?: number };
+        if ((q.node_name === undefined) !== (q.run_index === undefined)) {
+          throw new ValidationError('Give both node_name and run_index to delete one review, or neither to delete all of the run');
+        }
+        const deleted = await store.deleteReviews(id, q.node_name !== undefined ? { node_name: q.node_name, run_index: q.run_index! } : undefined);
+        return { deleted };
       }
     );
   });

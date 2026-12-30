@@ -73,7 +73,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
 ## What you get in Grafana
 
 - **Executions table**: execution id, workflow, status, outcome tag, failed node, error message, duration, tokens and timestamp. It follows the dashboard time range, sorts by column, filters by status, workflow, outcome and free text, and paginates.
-- **Error groups**: one group per error cause and failed node, so the same message from two nodes counts as two problems. The cause is the first line of the error message with the values that change from run to run masked. The rules run in order:
+- **Error groups**: one group per error cause and failed node, so the same message from two nodes counts as two problems. The cause is the first line of the error message, plus n8n's error description and error code when there are any, with the values that change from run to run masked. n8n often gives different causes the same short message (`The resource you are requesting could not be found`) and puts the real cause in the description, so these become separate groups: `<message> — <description> (code <code>)`. The code is read from n8n's `httpCode`, `code` (`ECONNREFUSED`, `23505`) or its cause, or sent by a workflow as `error_code`, and isn't repeated when the message already names it. The masking rules run in order on each part:
   1. URLs, emails, UUIDs, timestamps, IP addresses (with port) and hex ids are always masked.
   2. Durations (`30000ms`, `30 seconds`) become `<duration>`.
   3. Quoted **field, property and column names** are kept (`field "email"`, `reading 'name'`, `column "phone"`, `"email" is required`). Other quoted values are masked.
@@ -82,13 +82,15 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   6. Remaining ids such as `D-412` become `<id>`, and remaining numbers become `<n>`.
 
   When it's unclear whether a value is an id, it is masked. So `status code 401` and `status code 503`, or `field "email"` and `field "phone"`, stay separate, while `Order 1001 timed out after 30000ms` and `Order 1002 timed out after 30000ms` share a group. Click a group to filter its executions to that cause and node.
-  Each group shows whether one item keeps failing or many fail at once, for example `20 failures · 1 item` or `20 failures · 20 items · peak 20/min`. It also shows the top 5 items with their counts, and the first and last time the error was seen. Items are the identifiers the signature masks, such as order and record numbers, mixed ids like `D-412`, UUIDs, hex ids and emails. Durations, sizes, limits, positions, status codes, timestamps and URLs don't count. When no message names an item, the panel shows `—` instead of guessing. Click an item to filter the executions table to it. Items are read from the stored `error_message`, so rows recorded before this feature are covered too.
+  Each group shows whether one item keeps failing or many fail at once, for example `20 failures · 1 item` or `20 failures · 20 items · peak 20/min`. The peak counts failures in a rolling 60-second window, not per clock minute, so 20 failures in the 20 seconds from 12:00:50 show `peak 20/min`. It also shows the top 5 items with their counts, and the first and last time the error was seen. Items are the identifiers the signature masks, such as order and record numbers, mixed ids like `D-412`, UUIDs, hex ids and emails. Durations, sizes, limits, positions, status codes, timestamps and URLs don't count. When no message names an item, the panel shows `—` instead of guessing. Click an item to filter the executions table to it. Items are read from the stored `error_message`, so rows recorded before this feature are covered too.
   When runs carry a **correlation id** (see below), items are counted by it instead, and the message is only the fallback for runs without one. Correlation ids show with a link icon; clicking one lists the group's runs with that id.
+  Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
   - an **LLM** tab with prompt, response, model and prompt/response/reasoning/total tokens extracted from AI/LangChain nodes (`tokenUsage`, `tokenUsageEstimate`, OpenAI `usage`, …). See *Token counts* below
+  - **reviews** in the LLM tab: mark each AI answer **Good** or **Bad**, and save a corrected answer and a note (see *Reviews*). The **Reviewed** filter in the toolbar lists reviewed runs, runs with a good or bad answer, or runs without a review; reviewed runs show a `good`, `bad`, `mixed` or `noted` badge
   - a **Webhook** tab with the incoming request that started the run (method, URL, headers, query, params, body) and a **Copy JSON** button, so the workflow can be re-tested with the same data. It is stored by the sidecar and still works after n8n has pruned the execution
   - a **Telemetry** tab with the stored record (metadata, stack trace, sources, correlation id and where it came from, which steps were empty, and whether the outcome tag was sent by the workflow or set by the sidecar). This tab still works after n8n has pruned the execution.
   - the run's **correlation id** in the header; click it to list every run with that id, whatever its status or error group
@@ -100,15 +102,48 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, `correlation_id`, …) are accepted. |
-| `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `outcome_tag`, `token_count`, `token_count_estimated`, `metadata_json`, `error_description`, `correlation_id`, `retry_of`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
-| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact message item from `top_items`), `correlation_id` (exact), `empty_result=true` (only runs with an empty result), `q` (also searches correlation ids), `limit` (≤1000), `offset` |
+| `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, `correlation_id`, …) are accepted. Also `error_code` (else read from n8n's error) |
+| `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `error_description`, `error_code`, `outcome_tag`, `token_count`, `token_count_estimated`, `metadata_json`, `error_description`, `correlation_id`, `retry_of`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
+| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact message item from `top_items`), `correlation_id` (exact), `empty_result=true` (only runs with an empty result), `q` (also searches correlation ids), `limit` (≤1000), `offset`, `reviewed` (`true`/`false`), `review_verdict` (`good`/`bad`) |
 | `GET` | `/api/executions/:id` | One stored record |
 | `GET` | `/api/executions/:id/webhook` | The stored, redacted webhook request of an execution (404 when none was captured) |
 | `GET` | `/api/stats/daily` | Daily totals per workflow (UTC days): `runs`, `failures`, `empty_results`, `total_duration_ms`, `total_wait_ms`, averages with and without waiting, `tokens`, `tokens_estimated`, and `source` (`detail`: from the detailed rows, `daily`: saved after they were pruned). `from`, `to`, `workflow` |
 | `GET` | `/api/stats` | Counted like n8n Insights (see *Counting runs*; `all_runs=true` counts every run). Totals, `not_counted` (`manual`, `sub_workflow`), `avg_duration_ms` (with waiting) and `avg_active_duration_ms` (without), `waiting_runs`, `wait_unknown_runs`, `empty_result_count`, by status, by outcome, per workflow, error groups per signature and `failed_node` with `first_seen`, `last_seen`, `peak_per_minute`, `distinct_items` (`null` when no run has an item), `top_items` (`item`, `count`, `kind`: `correlation` or `message`), `unidentified_count` (`from`, `to`, `workflow`) |
+| `GET` | `/api/executions/:id/reviews` | The run's reviews: `node_name`, `run_index`, `verdict` (`good`, `bad` or null), `corrected_answer`, `note`, and the saved (masked) `prompt`, `answer` and `model` |
+| `PUT` | `/api/executions/:id/reviews` | Saves the review of one AI answer: `node_name`, `run_index`, `verdict`, `corrected_answer`, `note` (at least one of the last three). The prompt and answer are copied from n8n; `prompt`, `answer` and `model` in the body are used only when n8n no longer has the run |
+| `DELETE` | `/api/executions/:id/reviews` | `node_name` and `run_index` delete one review; neither deletes all of the run's reviews |
+| `GET` | `/api/error-groups/state` | Every error group's `status` (`open`/`fixed`), `fixed_at`, first and last seen, and alert state; `alerts` says whether alerts are on |
+| `PUT` | `/api/error-groups/state` | `error_signature`, `failed_node`, `fixed` (true: mark fixed; false: open again, no alert) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
 | `GET` | `/health` | DB status, whether n8n is configured, enrichment queue length, whether the missed-run poll is on |
+
+**Reviews.** In the drawer's LLM tab, each AI answer (one LLM call: a node's run) can be marked good or bad, with a corrected answer and a note. A verdict alone is saved at once; with the correction form open, **Save review** saves everything. When a review is saved, the sidecar copies that answer's prompt, response and model from n8n's own data (what the browser sends is used only when n8n no longer has the run), masked as described under *Privacy*. The copy is kept as it was: editing a review changes the verdict, correction and note only. **Reviewed runs are kept until their reviews are deleted**: the retention pruning skips them and their webhook request, and the drawer shows their saved prompt and answer after n8n has deleted the execution. Deleting a run's last review lets the next pruning remove it. `/api/executions?reviewed=true` (or `false`) and `review_verdict=good|bad` filter by review; a run with both a good and a bad answer matches both.
+
+**Privacy.** Before a prompt, answer, corrected answer or note is saved, the sidecar masks:
+- emails, as `[email]`;
+- phone numbers, as `[phone]`: numbers starting with `+`, in brackets or grouped (`555-123-4567`), and any 7–15 digits after words such as `phone` or `call`. Dates, times, amounts and plain ids are left alone;
+- card numbers, as `[card]`: 13–19 digits that pass the card checksum, so order numbers stay;
+- secrets, as `[REDACTED]`: API keys, bearer tokens, JWTs, and the values of fields such as `password`, `api_key`, `secret`, `token`, `pin` or `cvv` (`password: x`, `"api_key": "x"`, `token=x`);
+- the values of the extra field names you list in `MASK_FIELDS`, for example `MASK_FIELDS=customer_name,address,date_of_birth`. Names match whole and regardless of case; an unquoted value is masked up to the next comma, semicolon, bracket or line end.
+
+Masking is one way: the original text is never stored. `MASK_FIELDS` also masks those fields in captured webhook requests, on top of their usual credential masking. Requests and reviews saved before you set `MASK_FIELDS` are not changed. The drawer still shows live prompts from n8n unmasked; only what the sidecar saves is masked.
+
+**Alerts.** Set `ALERT_WEBHOOK_URL` to an n8n webhook (import `n8n-templates/error-group-alert.json`) and the sidecar POSTs to it once when an error group first appears (`error_group.new`), and once when a group marked fixed fails again (`error_group.returned`). Repeats of an open group never alert. Groups that exist when alerts are first turned on, or when the grouping rules change, are recorded as open without alerts. A failure that happened before the group was marked fixed, but was reported late, doesn't reopen it. Each alert waits `ALERT_DELAY_MS` (60 s) before it's sent. If in that time the failure moved to another group (its description arrived later) or turned out to be a manual or sub-workflow run, the alert is dropped. Pending alerts are stored in the database, so a restart doesn't lose them. A failed delivery is retried after 1, 2, 4 and 8 minutes, then given up. The body:
+
+```json
+{
+  "event": "error_group.new",
+  "summary": "New error in Orders at Call API: Timeout calling partner",
+  "error_signature": "Timeout calling partner", "failed_node": "Call API",
+  "first_seen": "…", "last_seen": "…", "fixed_at": null,
+  "failures": 1, "workflows": 1,
+  "latest": { "execution_id": "…", "workflow_id": "…", "workflow_name": "Orders", "error_message": "…", "error_description": null,
+              "error_code": null, "correlation_id": null, "at": "…", "n8n_url": "…" },
+  "dashboard_url": null
+}
+```
+
+`error_message` and `error_description` are masked like saved prompts. `ALERT_WEBHOOK_TOKEN` is sent as the `X-Alert-Token` header; use it with a Header Auth credential on the webhook.
 
 **Merge rules.** Events with the same `execution_id` merge into one row. Non-null values fill gaps. An `error` status is sticky, and once an execution has failed its first outcome tag is kept.
 **Outcome derivation** (when `outcome_tag` is empty): `error` if the run failed, `high_tokens` if `token_count > HIGH_TOKEN_THRESHOLD`, `empty_result` if the sidecar found an empty result, otherwise `ok`. Each row records whether its tag was sent by the workflow (`outcome_tag_source: workflow`) or derived by the sidecar (`derived`). A derived tag can be replaced by a sent one, or by `empty_result`. A sent tag is never replaced by a derived one, except that a run that failed is tagged `error`, as before.
@@ -159,6 +194,11 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `EMPTY_RESULT_CHECK` | `true` | Check successful runs for empty AI answers and empty final results (`false` disables it) |
 | `WAIT_TIME_CHECK` | `true` | Read each finished run's data once for the time it spent waiting, also for stored runs on startup (`false` disables it) |
 | `DAILY_TOTALS_RETENTION_DAYS` | `365` | Keep daily totals per workflow this long; they are saved when `RETENTION_DAYS` pruning deletes a day's detailed rows |
+| `MASK_FIELDS` | — | Extra field names whose values are masked in saved prompts, answers, reviews and webhook requests, comma separated (`customer_name,address`) |
+| `ALERT_WEBHOOK_URL` | — | n8n webhook that gets one POST when an error group is new or returns after being marked fixed (unset: no alerts) |
+| `ALERT_WEBHOOK_TOKEN` | — | Sent as `X-Alert-Token` with each alert |
+| `ALERT_DELAY_MS` | `60000` | Wait before an alert is sent, so a failure that moves to another group or is a manual run isn't alerted |
+| `ALERT_DASHBOARD_URL` | — | Dashboard link put in each alert |
 | `TOKEN_COUNT_CHECK` | `true` | Count each run's tokens from its execution data when the workflow sends none, and fill in stored runs on startup (`false` disables it) |
 | `EMPTY_RESULT_WORKFLOWS` | *(none)* | Workflows whose final result is checked, by name or id, each optionally `=Result node`: `Orders=Format Reply,Support Bot` |
 | `TELEMETRY_WORKFLOWS` | *(none)* | Extra telemetry or error workflows, by name or id. The two templates are recognised without it. |
@@ -177,6 +217,7 @@ Postgres: set `DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemet
   - set `INGEST_TOKEN` (add an `Authorization: Bearer …` header to the template HTTP nodes, preferably via a Header Auth credential)
   - set `READ_TOKEN`. It is stored in the dashboard JSON, so treat it as a soft gate rather than a secret.
 - Stored webhook requests are masked for credentials, but they still hold the business data your webhooks receive (names, emails, order details). They are served by the same read API, so the advice above applies to them too.
+- Reviews are written through the same API (`READ_TOKEN`), so anyone who can open the dashboard can add, change or delete reviews and mark error groups fixed. Saved prompts and answers are masked (see *Privacy*), but other business details in them stay.
 - `N8N_SECURE_COOKIE=false` in compose is for local HTTP only.
 
 ## Upgrading
@@ -189,6 +230,10 @@ Change `N8N_VERSION` / `GRAFANA_VERSION` in `.env`. The plugin uses only public 
 - on SQLite, a full copy of the database next to it: `telemetry.db.bak-before-signatures-v<new>-<timestamp>`.
 
 The sidecar logs `recalculated stored error signatures` with the counts. On Postgres, take a `pg_dump` before upgrading if you want a full backup.
+
+**Error groups with description and code (rules version 3).** On startup the sidecar adds the `error_code` column, then recalculates every stored signature with the run's error description, after the backups above (`signature_backup_v2`, and on SQLite `telemetry.db.bak-before-signatures-v3-<timestamp>`). Failures that shared a short message but had different descriptions become separate groups. Stored rows have no error code yet; codes are read for new failures.
+
+**Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 
 **Correlation ids.** On startup the sidecar adds the `correlation_id` and `correlation_source` columns to an older database (existing rows are kept). It then fills them in from the stored webhook requests and lets retries inherit them, and logs `filled in correlation ids` with the counts. It does this again when `CORRELATION_ID_PATHS` changes. Only ids read from requests or inherited are recalculated; ids sent on ingest are never touched.
 

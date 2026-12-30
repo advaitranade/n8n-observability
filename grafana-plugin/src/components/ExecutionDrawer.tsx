@@ -18,7 +18,8 @@ import {
 } from '@grafana/ui';
 import { SidecarError, type SidecarClient } from '../api';
 import { formatDuration, formatNumber, formatTimestamp, n8nLink, outcomeColor, replayableRequest, shortNodeType, statusColor } from '../format';
-import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, WebhookPayload } from '../types';
+import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, Review, WebhookPayload } from '../types';
+import { ReviewBox } from './ReviewBox';
 import { ESTIMATE_NOTE, TokenCount } from './TokenCount';
 
 const isEstimate = (l: LlmInfo) => l.tokens_estimated ?? l.estimated;
@@ -84,8 +85,37 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
     return () => ac.abort();
   }, [executionId, client]);
 
+  // Reviews of the AI answers; they keep their prompt and answer after n8n deletes the run.
+  type Reviews = { id: string; items: Review[]; error: string | null };
+  const [reviewState, setReviewState] = useState<Reviews | null>(null);
+  const reviews = reviewState && reviewState.id === executionId ? reviewState : null;
+  useEffect(() => {
+    if (!executionId) {
+      return;
+    }
+    const ac = new AbortController();
+    client
+      .reviews(executionId, ac.signal)
+      .then((items) => setReviewState({ id: executionId, items, error: null }))
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted) {
+          setReviewState({ id: executionId, items: [], error: e instanceof Error ? e.message : String(e) });
+        }
+      });
+    return () => ac.abort();
+  }, [executionId, client]);
+  const reviewKey = (node: string, runIndex: number) => `${node}\u0000${runIndex}`;
+  const reviewFor = (node: string, runIndex: number) => reviews?.items.find((r) => reviewKey(r.node_name, r.run_index) === reviewKey(node, runIndex));
+  const onReviewChange = (node: string, runIndex: number) => (saved: Review | null) =>
+    setReviewState((prev) => {
+      const others = (prev && prev.id === executionId ? prev.items : []).filter((r) => reviewKey(r.node_name, r.run_index) !== reviewKey(node, runIndex));
+      return { id: executionId!, items: saved ? [...others, saved] : others, error: null };
+    });
+
   const link = n8nLink({ ...row, n8n_url: data?.n8n_url ?? row.n8n_url }, n8nPublicUrl);
   const llmNodes = useMemo(() => (data?.nodes ?? []).filter((n) => n.llm), [data]);
+  // Reviews whose answer is not in what n8n returned (n8n deleted the run's data): shown from the saved copy.
+  const savedOnly = (reviews?.items ?? []).filter((r) => !llmNodes.some((n) => n.name === r.node_name && n.run_index === r.run_index));
   const approx = data?.llm_summary.tokens_estimated ? '~' : '';
   const timeline = useMemo(() => {
     const nodes = data?.nodes ?? [];
@@ -247,9 +277,58 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 </div>
                 <TextBlock label="Prompt" text={n.llm!.prompt} />
                 <TextBlock label="Response" text={n.llm!.response} />
+                {executionId && (
+                  <ReviewBox
+                    key={reviewFor(n.name, n.run_index)?.updated_at ?? 'new'}
+                    executionId={executionId}
+                    nodeName={n.name}
+                    runIndex={n.run_index}
+                    prompt={n.llm!.prompt}
+                    answer={n.llm!.response}
+                    model={n.llm!.model}
+                    review={reviewFor(n.name, n.run_index)}
+                    client={client}
+                    onChange={onReviewChange(n.name, n.run_index)}
+                  />
+                )}
               </div>
             ))}
           </>
+        )}
+
+        {tab === 'llm' && !loading && executionId && savedOnly.length > 0 && (
+          <div data-testid="saved-reviews">
+            <div className={styles.muted}>Saved reviews (prompt and answer as they were when reviewed)</div>
+            {savedOnly.map((r) => (
+              <div key={reviewKey(r.node_name, r.run_index)} className={styles.llmCard} data-testid="saved-review">
+                <div className={styles.llmHeader}>
+                  <strong>{r.node_name}</strong>
+                  {r.run_index > 0 && <span className={styles.muted}>run {r.run_index + 1}</span>}
+                  {r.model && <Badge text={r.model} color="purple" icon="ai" />}
+                </div>
+                <TextBlock label="Prompt" text={r.prompt} />
+                <TextBlock label="Response" text={r.answer} />
+                {r.corrected_answer && <TextBlock label="Corrected answer" text={r.corrected_answer} />}
+                <ReviewBox
+                  key={r.updated_at}
+                  executionId={executionId}
+                  nodeName={r.node_name}
+                  runIndex={r.run_index}
+                  prompt={r.prompt}
+                  answer={r.answer}
+                  model={r.model}
+                  review={r}
+                  client={client}
+                  onChange={onReviewChange(r.node_name, r.run_index)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+        {tab === 'llm' && reviews?.error && (
+          <div className={styles.muted} data-testid="reviews-error">
+            Reviews could not be loaded: {reviews.error}
+          </div>
         )}
 
         {tab === 'webhook' && executionId && <WebhookTab executionId={executionId} client={client} />}
@@ -291,6 +370,14 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 <>
                   <dt>Error details</dt>
                   <dd data-testid="telemetry-error-description">{row.error_description}</dd>
+                </>
+              )}
+              {row.error_code && (
+                <>
+                  <dt>Error code</dt>
+                  <dd className={styles.mono} data-testid="telemetry-error-code">
+                    {row.error_code}
+                  </dd>
                 </>
               )}
               <dt>Error group</dt>

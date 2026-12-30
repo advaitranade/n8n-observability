@@ -1,4 +1,4 @@
-import type { ExecutionList, ExecutionQuery, Inspection, Stats, WebhookPayload } from './types';
+import type { ExecutionList, ExecutionQuery, Inspection, Review, ReviewInput, Stats, WebhookPayload } from './types';
 
 export class SidecarError extends Error {
   constructor(
@@ -46,14 +46,26 @@ export class SidecarClient {
     this.doFetch = opts.fetchImpl ?? ((...args) => fetch(...args));
   }
 
-  private async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  private get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('GET', path, undefined, signal);
+  }
+
+  /** Marks an error group fixed (its next failure reopens it and sends an alert, if set up), or open again. */
+  setGroupFixed(errorSignature: string, failedNode: string | null, fixed: boolean): Promise<{ status: 'open' | 'fixed'; fixed_at: number | null }> {
+    return this.request('PUT', '/api/error-groups/state', { error_signature: errorSignature, failed_node: failedNode, fixed });
+  }
+
+  private async request<T>(method: 'GET' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (this.opts.readToken) {
       headers['X-Read-Token'] = this.opts.readToken;
     }
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json';
+    }
     let res: Response;
     try {
-      res = await this.doFetch(`${this.baseUrl}${path}`, { headers, signal });
+      res = await this.doFetch(`${this.baseUrl}${path}`, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
         throw e;
@@ -89,6 +101,19 @@ export class SidecarClient {
 
   inspect(executionId: string, signal?: AbortSignal): Promise<Inspection> {
     return this.get(`/api/n8n/execution/${encodeURIComponent(executionId)}`, signal);
+  }
+
+  async reviews(executionId: string, signal?: AbortSignal): Promise<Review[]> {
+    const res = await this.get<{ items?: Review[] }>(`/api/executions/${encodeURIComponent(executionId)}/reviews`, signal);
+    return Array.isArray(res.items) ? res.items : [];
+  }
+
+  saveReview(executionId: string, review: ReviewInput): Promise<Review> {
+    return this.request('PUT', `/api/executions/${encodeURIComponent(executionId)}/reviews`, review);
+  }
+
+  async deleteReview(executionId: string, nodeName: string, runIndex: number): Promise<void> {
+    await this.request('DELETE', `/api/executions/${encodeURIComponent(executionId)}/reviews${buildQueryString({ node_name: nodeName, run_index: runIndex })}`);
   }
 
   /** The stored webhook request of an execution, or null when none was captured. */

@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { SidecarClient, SidecarError } from '../api';
 import { ExecutionDrawer } from './ExecutionDrawer';
 import { inspection, jsonResponse, okRow, row } from '../testFixtures';
@@ -222,5 +222,118 @@ describe('ExecutionDrawer token counts', () => {
     render(<ExecutionDrawer row={{ ...row, token_count: 11, token_count_estimated: true }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
     fireEvent.click(screen.getByText('Telemetry'));
     expect(screen.getByTestId('telemetry-tokens')).toHaveTextContent(/^~11 tokens$/);
+  });
+});
+
+describe('ExecutionDrawer reviews', () => {
+  const saved = {
+    execution_id: '1042',
+    node_name: 'OpenAI Chat Model',
+    run_index: 0,
+    verdict: 'bad' as const,
+    corrected_answer: '4',
+    note: 'too wordy',
+    prompt: 'Human: What is 2+2?',
+    answer: '2 + 2 = 4',
+    model: 'gpt-4o-mini',
+    workflow_id: 'wf_ai_1',
+    workflow_name: 'Support Bot',
+    created_at: 1766224000000,
+    updated_at: 1766224000000,
+  };
+
+  /** A sidecar that answers per URL and records what the drawer sends. */
+  function sidecar(opts: { reviews?: unknown[]; n8nHasRun?: boolean } = {}) {
+    const sent: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+    const fetchImpl = jest.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+      sent.push({ method, url, body });
+      if (url.includes('/reviews')) {
+        if (method === 'PUT') {
+          return jsonResponse({ ...saved, ...body, execution_id: '1042', updated_at: 1766224100000 });
+        }
+        if (method === 'DELETE') {
+          return jsonResponse({ deleted: 1 });
+        }
+        return jsonResponse({ items: opts.reviews ?? [] });
+      }
+      if (url.includes('/api/n8n/execution/')) {
+        return opts.n8nHasRun === false ? jsonResponse({ message: 'Execution not found in n8n (it may have been pruned)' }, 404) : jsonResponse(inspection);
+      }
+      return jsonResponse({}, 404);
+    });
+    return { client: new SidecarClient({ baseUrl: 'http://sidecar.test', fetchImpl: fetchImpl as unknown as typeof fetch }), sent };
+  }
+
+  it('marks an answer good at once, with the prompt and answer it showed', async () => {
+    const { client, sent } = sidecar();
+    render(<ExecutionDrawer row={row} client={client} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('LLM'));
+    const box = await screen.findByTestId('review-box');
+    expect(screen.getByTestId('review-good')).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByTestId('review-good'));
+    await waitFor(() => expect(sent.some((c) => c.method === 'PUT')).toBe(true));
+    const put = sent.find((c) => c.method === 'PUT')!;
+    expect(put.url).toBe('http://sidecar.test/api/executions/1042/reviews');
+    expect(put.body).toEqual({
+      node_name: 'OpenAI Chat Model',
+      run_index: 0,
+      verdict: 'good',
+      corrected_answer: null,
+      note: null,
+      prompt: 'Human: What is 2+2?',
+      answer: '2 + 2 = 4',
+      model: 'gpt-4o-mini',
+    });
+    expect(await within(await screen.findByTestId('review-box')).findByTestId('review-status')).toHaveTextContent('Saved');
+    expect(box).toBeDefined();
+  });
+
+  it('saves a corrected answer and a note with the verdict', async () => {
+    const { client, sent } = sidecar();
+    render(<ExecutionDrawer row={row} client={client} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('LLM'));
+    fireEvent.click(await screen.findByTestId('review-open'));
+    fireEvent.click(screen.getByTestId('review-bad')); // with the form open, nothing is sent until Save
+    expect(sent.some((c) => c.method === 'PUT')).toBe(false);
+    fireEvent.change(screen.getByTestId('review-corrected'), { target: { value: '4' } });
+    fireEvent.change(screen.getByTestId('review-note'), { target: { value: 'too wordy' } });
+    fireEvent.click(screen.getByTestId('review-save'));
+    await waitFor(() => expect(sent.find((c) => c.method === 'PUT')?.body).toMatchObject({ verdict: 'bad', corrected_answer: '4', note: 'too wordy' }));
+  });
+
+  it('shows a saved review and deletes it after confirming', async () => {
+    const { client, sent } = sidecar({ reviews: [saved] });
+    render(<ExecutionDrawer row={row} client={client} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('LLM'));
+    await waitFor(() => expect(screen.getByTestId('review-bad')).toHaveAttribute('aria-pressed', 'true'));
+    expect(screen.getByTestId('review-corrected')).toHaveValue('4');
+    expect(screen.getByTestId('review-note')).toHaveValue('too wordy');
+    fireEvent.click(screen.getByTestId('review-delete'));
+    expect(sent.some((c) => c.method === 'DELETE')).toBe(false); // asks first
+    fireEvent.click(screen.getByText('Delete review'));
+    await waitFor(() => expect(sent.find((c) => c.method === 'DELETE')?.url).toBe('http://sidecar.test/api/executions/1042/reviews?node_name=OpenAI+Chat+Model&run_index=0'));
+    await waitFor(() => expect(screen.getByTestId('review-bad')).toHaveAttribute('aria-pressed', 'false'));
+  });
+
+  it('shows saved reviews with their prompt and answer after n8n deleted the run', async () => {
+    const { client } = sidecar({ reviews: [saved], n8nHasRun: false });
+    render(<ExecutionDrawer row={row} client={client} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('LLM'));
+    const card = await screen.findByTestId('saved-review');
+    expect(card).toHaveTextContent('OpenAI Chat Model');
+    expect(card).toHaveTextContent('Human: What is 2+2?');
+    expect(card).toHaveTextContent('2 + 2 = 4');
+    expect(card).toHaveTextContent('Corrected answer');
+    expect(within(card).getByTestId('review-bad')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Execution data no longer in n8n')).toBeInTheDocument();
+  });
+
+  it('shows the error code in the Telemetry tab', async () => {
+    const { client } = sidecar();
+    render(<ExecutionDrawer row={{ ...row, error_code: '404' }} client={client} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-error-code')).toHaveTextContent('404');
   });
 });

@@ -186,6 +186,26 @@ for (const d of drivers) {
         expect(burst.top_items).toEqual(['10001', '10002', '10003', '10004', '10005'].map((item) => ({ item, count: 1, kind: 'message' })));
       });
 
+      it('counts the peak in a rolling 60-second window, not per clock minute', async () => {
+        // 20 failures in 20 seconds from 12:00:50: 10 fall in 12:00 and 10 in 12:01 on the clock
+        const start = Date.UTC(2026, 11, 1, 12, 0, 50);
+        for (let i = 0; i < 20; i++) {
+          await fail(`roll_${i}`, `Rolling burst for lead ${500 + i}`, start + i * 1_000);
+        }
+        // window edges: 59.999 s apart is the same minute, 60 s apart is not
+        await fail('edge_1', 'Edge case 1', start + 10 * MIN);
+        await fail('edge_2', 'Edge case 1', start + 10 * MIN + 59_999);
+        await fail('edge_3', 'Edge case 2', start + 20 * MIN);
+        await fail('edge_4', 'Edge case 2', start + 20 * MIN + 60_000);
+        const stats = await store.stats({ from: start - MIN, to: start + 30 * MIN });
+        const peak = (sig: string) => stats.error_groups.find((g) => g.error_signature === sig)?.peak_per_minute;
+        expect(peak('Rolling burst for lead <n>')).toBe(20);
+        expect(peak('Edge case <n>')).toBe(2);
+        // the two pairs share a signature: only the 59.999 s pair counts as 2
+        await fail('edge_5', 'Edge case 9', start + 25 * MIN);
+        expect((await store.stats({ from: start + 19 * MIN, to: start + 30 * MIN })).error_groups.find((g) => g.error_signature === 'Edge case <n>')?.peak_per_minute).toBe(1);
+      });
+
       it('reports no items, not a guess, when messages name none', async () => {
         const g = await group('Request failed with status code 503 after <duration>');
         expect(g).toMatchObject({ count: 5, distinct_items: null, top_items: [], unidentified_count: 5, peak_per_minute: 1 });
@@ -266,6 +286,33 @@ for (const d of drivers) {
       });
     });
 
+    it('groups the same short message by its cause, also when message and cause arrive in different events', async () => {
+      const ts = t0 + 40 * 86_400_000;
+      const NOT_FOUND = 'The resource you are requesting could not be found';
+      // the workflow reports the short message first; the Error Trigger then brings the description
+      await store.upsert(normalizeRunPayload({ workflow_id: 'ai', execution_id: 'nf1', status: 'error', error_message: NOT_FOUND, failed_node: 'AI Agent' }, opts, ts));
+      expect((await store.getByExecutionId('nf1'))?.error_signature).toBe(NOT_FOUND);
+      await store.upsert(
+        normalizeErrorPayload({ execution: { id: 'nf1', error: { message: NOT_FOUND, description: 'The model `gpt-5-mini` has been deprecated' }, lastNodeExecuted: 'AI Agent' }, workflow: { id: 'ai' } }, ts)
+      );
+      expect((await store.getByExecutionId('nf1'))?.error_signature).toBe(`${NOT_FOUND} — The model \`<str>\` has been deprecated`);
+      // a later event without the description keeps it, and the signature with it
+      await store.upsert(normalizeRunPayload({ workflow_id: 'ai', execution_id: 'nf1', status: 'error', error_message: NOT_FOUND }, opts, ts));
+      expect((await store.getByExecutionId('nf1'))?.error_signature).toBe(`${NOT_FOUND} — The model \`<str>\` has been deprecated`);
+      const fail = (id: string, error: Record<string, unknown>) =>
+        store.upsert(normalizeErrorPayload({ execution: { id, error: { message: NOT_FOUND, ...error }, lastNodeExecuted: 'AI Agent' }, workflow: { id: 'ai' } }, ts));
+      await fail('nf2', { description: 'The model `gpt-4o-mini` has been deprecated' });
+      await fail('nf3', { httpCode: '404' });
+      await fail('nf4', { httpCode: '404' });
+      const groups = (await store.stats({ from: ts, to: ts })).error_groups.map((g) => [g.error_signature, g.count]).sort();
+      expect(groups).toEqual([
+        [`${NOT_FOUND} (code 404)`, 2],
+        [`${NOT_FOUND} — The model \`<str>\` has been deprecated`, 2],
+      ]);
+      expect((await store.getByExecutionId('nf3'))?.error_code).toBe('404');
+      expect((await store.list({ q: '404', from: ts, to: ts, limit: 10, offset: 0 })).total).toBe(2);
+    });
+
     it('recalculates stored signatures from error_message when the rules change, keeping a backup', async () => {
       const ts = t0 + 30 * 86_400_000;
       // rows as an older sidecar stored them, with version 1 signatures
@@ -285,7 +332,7 @@ for (const d of drivers) {
 
       const fresh = new SqlStore(driver);
       await fresh.init();
-      expect(fresh.signatureMigration).toMatchObject({ from: 1, to: 2, changed: 3, backupTable: 'signature_backup_v1' });
+      expect(fresh.signatureMigration).toMatchObject({ from: 1, to: 3, changed: 3, backupTable: 'signature_backup_v1' });
       const sigs = (await fresh.list({ from: ts, to: ts, limit: 10, offset: 0 })).items.map((r) => [r.execution_id, r.error_signature]).sort();
       expect(sigs).toEqual([
         ['sig_1', 'Request failed with status code 401'],
@@ -296,6 +343,23 @@ for (const d of drivers) {
         `SELECT b.error_signature FROM signature_backup_v1 b JOIN executions e ON e.id = b.id WHERE e.execution_id = 'sig_1'`
       );
       expect(backup.map((b) => b.error_signature)).toEqual(['Request failed with status code <n>']);
+
+      // a version 2 database: signatures from the message only; rows with a cause are split, after a backup
+      await driver.query(
+        `INSERT INTO executions (execution_id, status, failed_node, error_message, error_description, error_signature, ts, created_at, updated_at)
+         VALUES ('sig_4', 'error', 'AI Agent', 'The resource you are requesting could not be found', 'The model \`gpt-5-mini\` has been deprecated',
+                 'The resource you are requesting could not be found', ?, ?, ?)`,
+        [ts, ts, ts]
+      );
+      await driver.query("UPDATE sidecar_meta SET value = '2' WHERE key = 'signature_version'");
+      const v2 = new SqlStore(driver);
+      await v2.init();
+      expect(v2.signatureMigration).toMatchObject({ from: 2, to: 3, changed: 1, backupTable: 'signature_backup_v2' });
+      expect((await v2.getByExecutionId('sig_4'))?.error_signature).toBe('The resource you are requesting could not be found — The model `<str>` has been deprecated');
+      const v2backup = await driver.query<{ error_signature: string }>(
+        `SELECT b.error_signature FROM signature_backup_v2 b JOIN executions e ON e.id = b.id WHERE e.execution_id = 'sig_4'`
+      );
+      expect(v2backup.map((b) => b.error_signature)).toEqual(['The resource you are requesting could not be found']);
 
       // already on the current version: nothing to do
       const again = new SqlStore(driver);
@@ -472,7 +536,7 @@ describe('signature recalculation on a SQLite file', () => {
       const store = new SqlStore(sqliteDriver(file));
       await store.init();
       const backupFile = store.signatureMigration?.backupFile;
-      expect(backupFile).toMatch(/telemetry\.db\.bak-before-signatures-v2-\d{8}T\d{6}$/);
+      expect(backupFile).toMatch(/telemetry\.db\.bak-before-signatures-v3-\d{8}T\d{6}$/);
       expect((await store.getByExecutionId('f1'))?.error_signature).toBe('Request failed with status code 401');
       await store.close();
 

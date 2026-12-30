@@ -35,6 +35,12 @@ function bool(v: unknown): boolean | null {
   return null;
 }
 
+/** An error code sent by a workflow: up to 64 characters, no spaces. */
+function codeValue(v: unknown): string | null {
+  const s = str(v, 64);
+  return s && /^[\w.:-]+$/.test(s) ? s : null;
+}
+
 function num(v: unknown): number | null {
   if (v === undefined || v === null || v === '') {
     return null;
@@ -110,7 +116,7 @@ export function normalizeTag(v: unknown): string | null {
 // for the later rules). When it is unclear whether a value names a cause or a run, it is masked.
 
 /** Bumped whenever the rules change; stored signatures are recalculated on startup (see SqlStore.init). */
-export const SIGNATURE_VERSION = 2;
+export const SIGNATURE_VERSION = 3;
 
 type TokenKind = 'url' | 'email' | 'uuid' | 'time' | 'host' | 'hex' | 'duration' | 'str' | 'status' | 'code' | 'id' | 'n';
 type Decision = 'mask' | 'keep' | 'skip';
@@ -256,23 +262,65 @@ function tokenize(message: string): { text: string; tokens: Token[] } {
   return { text, tokens };
 }
 
-/**
- * Reduces an error message to a stable "signature": failures with the same cause share it, while different
- * causes stay apart. "Item 42 not found" ~ "Item 7 not found", but "status code 401" ≠ "status code 503"
- * and 'field "email" is required' ≠ 'field "phone" is required'.
- */
-export function errorSignature(message: string | null | undefined): string | null {
-  if (!message) {
-    return null;
-  }
+/** The message (or description) part of a signature: its first line with the run-specific values masked. */
+function messageSignature(message: string): string {
   const { text, tokens } = tokenize(message);
   const render = (s: string): string =>
     s.replace(SENTINEL, (_m, c: string) => {
       const t = tokens[c.charCodeAt(0) - 0xe000]!;
       return t.keep ? render(t.match) : SIGNATURE_RULES.find((r) => r.kind === t.kind)!.mask(t.match);
     });
-  const sig = render(text).replace(/\s+/g, ' ').trim();
-  return sig.slice(0, 300) || null;
+  return render(text).replace(/\s+/g, ' ').trim();
+}
+
+/** Longest stored signature (also the longest the error_signature filter accepts). */
+export const MAX_SIGNATURE_LENGTH = 300;
+
+/**
+ * Reduces an error to a stable "signature": failures with the same cause share it, while different causes stay
+ * apart. "Item 42 not found" ~ "Item 7 not found", but "status code 401" ≠ "status code 503" and
+ * 'field "email" is required' ≠ 'field "phone" is required'.
+ *
+ * n8n often reports different causes with the same short message ("The resource you are requesting could not
+ * be found") and puts the cause in the description, or in an error code. Both are part of the signature, masked
+ * by the same rules: "<message> — <description> (code <code>)". A code the message already names is not repeated.
+ */
+export function errorSignature(message: string | null | undefined, description?: string | null, code?: string | null): string | null {
+  if (!message) {
+    return null;
+  }
+  const parts = [messageSignature(message)];
+  const desc = description ? messageSignature(description) : '';
+  if (desc && desc !== parts[0]) {
+    parts.push(desc);
+  }
+  let sig = parts.join(' — ');
+  if (code) {
+    // the code is masked like one in a message ("code 404" is kept, a per-run number is not)
+    const codePart = messageSignature(`code ${code}`);
+    const kept = codePart.replace(/^code /, '');
+    if (!new RegExp(`(?:^|[^\\w-])${kept.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(sig)) {
+      sig += ` (${codePart})`;
+    }
+  }
+  return sig.slice(0, MAX_SIGNATURE_LENGTH) || null;
+}
+
+/**
+ * The error code of an n8n error, when it has one: httpCode (NodeApiError), code (network and driver errors such
+ * as ECONNREFUSED or 23505), or the code of its cause. Codes longer than 64 characters or with spaces are ignored.
+ */
+export function errorCodeOf(err: unknown): string | null {
+  if (!isObj(err)) {
+    return null;
+  }
+  const cause = isObj(err.cause) ? err.cause : {};
+  for (const v of [err.httpCode, err.code, cause.httpCode, cause.code]) {
+    if ((typeof v === 'string' || typeof v === 'number') && /^[\w.:-]{1,64}$/.test(String(v))) {
+      return String(v);
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- affected items
@@ -398,6 +446,8 @@ export function normalizeErrorPayload(body: unknown, now = Date.now()): Telemetr
     str(err.description, 4000) ??
     (Object.keys(err).length ? 'Unknown error' : null);
   const description = str(json.error_description, 4000) ?? str(err.description, 4000);
+  const error_description = description && description !== error_message ? description : null;
+  const error_code = codeValue(json.error_code) ?? errorCodeOf(err);
 
   const workflow_id = str(json.workflow_id, 128) ?? str(workflow.id, 128);
   const workflow_name = str(json.workflow_name, 512) ?? str(workflow.name, 512);
@@ -419,9 +469,10 @@ export function normalizeErrorPayload(body: unknown, now = Date.now()): Telemetr
     outcome_tag_source: sentTag ? 'workflow' : 'derived',
     failed_node: str(json.failed_node, 512) ?? str(execution.lastNodeExecuted, 512) ?? str(errNode.name, 512),
     error_message,
-    error_description: description && description !== error_message ? description : null,
+    error_description,
+    error_code,
     error_stack: str(json.error_stack, 16000) ?? str(err.stack, 16000),
-    error_signature: errorSignature(error_message),
+    error_signature: errorSignature(error_message, error_description, error_code),
     duration_ms: num(json.duration_ms) ?? (started_at ? Math.max(0, finished_at - started_at) : null),
     token_count: num(json.token_count),
     token_count_estimated: num(json.token_count) === null ? null : bool(json.token_count_estimated ?? json.tokens_estimated),
@@ -456,7 +507,9 @@ export function normalizeRunPayload(body: unknown, opts: RunNormalizeOptions, no
   }
 
   const error_message = str(body.error_message, 4000);
-  const error_description = str(body.error_description, 4000);
+  const description = str(body.error_description, 4000);
+  const error_description = description && description !== error_message ? description : null;
+  const error_code = codeValue(body.error_code);
   const failed_node = str(body.failed_node, 512);
   const status = normalizeStatus(body.status, error_message || failed_node ? 'error' : 'success');
   const token_count = num(body.token_count);
@@ -485,9 +538,10 @@ export function normalizeRunPayload(body: unknown, opts: RunNormalizeOptions, no
     outcome_tag_source,
     failed_node,
     error_message,
-    error_description: error_description && error_description !== error_message ? error_description : null,
+    error_description,
+    error_code,
     error_stack: null,
-    error_signature: errorSignature(error_message),
+    error_signature: errorSignature(error_message, error_description, error_code),
     duration_ms: num(body.duration_ms) ?? (started_at ? Math.max(0, finished_at - started_at) : null),
     token_count,
     token_count_estimated: token_count === null ? null : bool(body.token_count_estimated ?? body.tokens_estimated),
@@ -527,6 +581,7 @@ export function normalizeN8nExecution(raw: unknown, now = Date.now()): Telemetry
     failed_node: null,
     error_message: null,
     error_description: null,
+    error_code: null,
     error_stack: null,
     error_signature: null,
     duration_ms: started_at !== null && finished_at !== null ? Math.max(0, finished_at - started_at) : null,

@@ -1,7 +1,8 @@
 import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths } from '../correlation.js';
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
-import type { DailyTotal, ExecutionFilters, ExecutionRow, Stats, TelemetryEvent, WebhookPayload } from '../types.js';
+import { maskText } from '../privacy.js';
+import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
 
@@ -40,6 +41,13 @@ export interface CorrelationMigration {
 export interface StoreOptions {
   /** Parsed CORRELATION_ID_PATHS, used to fill correlation ids of existing rows from their stored webhook request. */
   correlationPaths?: string[][];
+  /** Extra field names (MASK_FIELDS) masked in saved prompts and answers, with personal data and secrets. */
+  maskFields?: string[];
+  /**
+   * When set, alerts are queued for new and returning error groups, due this many ms after the failure (so a
+   * failure that moves to another group, or turns out to be a manual run, is not alerted). Unset: no alerts.
+   */
+  alertDelayMs?: number;
 }
 
 export interface Store {
@@ -66,6 +74,13 @@ export interface Store {
   daily(range: { from?: number; to?: number; workflow?: string[] }): Promise<DailyTotal[]>;
   stats(range: { from?: number; to?: number; workflow?: string[]; all_runs?: boolean }): Promise<Stats>;
   prune(olderThanTs: number, dailyKeepFromTs?: number): Promise<number>;
+  saveReview(r: ReviewInput): Promise<Review | null>;
+  reviews(executionId: string): Promise<Review[]>;
+  deleteReviews(executionId: string, node?: { node_name: string; run_index: number }): Promise<number>;
+  groupStates(): Promise<ErrorGroupState[]>;
+  setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
+  dueAlerts(now?: number): Promise<DueAlert[]>;
+  alertDone(g: Pick<ErrorGroupState, 'error_signature' | 'failed_node'>, outcome: { sent: true } | { sent: false; retryAt: number | null }): Promise<void>;
   /** Execution ids seen since `sinceTs` that still lack timing (used to resume enrichment after a restart). */
   missingTiming(sinceTs: number, limit: number): Promise<string[]>;
   ping(): Promise<boolean>;
@@ -86,6 +101,7 @@ const COLUMNS = [
   'failed_node',
   'error_message',
   'error_description',
+  'error_code',
   'error_stack',
   'error_signature',
   'duration_ms',
@@ -124,6 +140,7 @@ function ddl(dialect: Dialect): string[] {
       failed_node TEXT,
       error_message TEXT,
       error_description TEXT,
+      error_code TEXT,
       error_stack TEXT,
       error_signature TEXT,
       duration_ms BIGINT,
@@ -132,6 +149,7 @@ function ddl(dialect: Dialect): string[] {
       token_count_source TEXT,
       wait_ms BIGINT,
       data_read_at BIGINT,
+      review_state TEXT,
       mode TEXT,
       execution_url TEXT,
       retry_of TEXT,
@@ -190,6 +208,39 @@ function ddl(dialect: Dialect): string[] {
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (day, workflow_id)
     )`,
+    // Reviews of AI answers, one per LLM call (node and run index) in a run. Kept until deleted, with the prompt
+    // and answer as they were, so they outlive n8n's execution data and the sidecar's own retention.
+    `CREATE TABLE IF NOT EXISTS reviews (
+      execution_id TEXT NOT NULL,
+      node_name TEXT NOT NULL,
+      run_index INTEGER NOT NULL,
+      verdict TEXT,
+      corrected_answer TEXT,
+      note TEXT,
+      prompt TEXT,
+      answer TEXT,
+      model TEXT,
+      workflow_id TEXT,
+      workflow_name TEXT,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      PRIMARY KEY (execution_id, node_name, run_index)
+    )`,
+    // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
+    `CREATE TABLE IF NOT EXISTS error_group_state (
+      error_signature TEXT NOT NULL,
+      failed_node TEXT NOT NULL,
+      status TEXT NOT NULL,
+      first_seen BIGINT NOT NULL,
+      last_seen BIGINT NOT NULL,
+      fixed_at BIGINT,
+      alert_kind TEXT,
+      alert_due_at BIGINT,
+      alerted_at BIGINT,
+      alert_count INTEGER NOT NULL DEFAULT 0,
+      alert_attempts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (error_signature, failed_node)
+    )`,
   ];
 }
 
@@ -218,6 +269,7 @@ const UPSERT_SET = `
   failed_node = COALESCE(excluded.failed_node, executions.failed_node),
   error_message = COALESCE(excluded.error_message, executions.error_message),
   error_description = COALESCE(excluded.error_description, executions.error_description),
+  error_code = COALESCE(excluded.error_code, executions.error_code),
   error_stack = COALESCE(excluded.error_stack, executions.error_stack),
   error_signature = COALESCE(excluded.error_signature, executions.error_signature),
   duration_ms = COALESCE(excluded.duration_ms, executions.duration_ms),
@@ -274,7 +326,29 @@ function parseFindings(v: unknown): EmptyFinding[] | null {
  */
 export const NOT_COUNTED_MODES = ['manual', 'integrated'] as const;
 const COUNTED_RUN = `(mode IS NULL OR mode NOT IN (${NOT_COUNTED_MODES.map((m) => `'${m}'`).join(', ')}))`;
+/** Failures that make up an error group's state and alerts: counted runs (no manual or sub-workflow runs). */
+const GROUPED_STATUS = new Set(['error', 'crashed']);
+const GROUPED_ROW = `error_signature IS NOT NULL AND status IN ('error', 'crashed') AND ${COUNTED_RUN}`;
+
+function toGroupState(r: Record<string, unknown>): ErrorGroupState {
+  const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+  return {
+    error_signature: String(r.error_signature),
+    failed_node: r.failed_node ? String(r.failed_node) : null,
+    status: r.status === 'fixed' ? 'fixed' : 'open',
+    first_seen: Number(r.first_seen),
+    last_seen: Number(r.last_seen),
+    fixed_at: num(r.fixed_at),
+    alert_kind: r.alert_kind === 'new' || r.alert_kind === 'returned' ? r.alert_kind : null,
+    alert_due_at: num(r.alert_due_at),
+    alerted_at: num(r.alerted_at),
+    alert_count: Number(r.alert_count ?? 0),
+    alert_attempts: Number(r.alert_attempts ?? 0),
+  };
+}
 const DAY_MS = 86_400_000;
+/** Peak failures per minute are counted in a rolling window of this length. */
+const PEAK_WINDOW_MS = 60_000;
 const FAILED = "status IN ('error', 'crashed')";
 /** Duration without time spent waiting (Wait nodes, forms, approvals); wait_ms is null until the run's data was read. */
 const ACTIVE_DURATION = 'CASE WHEN wait_ms IS NULL THEN duration_ms WHEN wait_ms > duration_ms THEN 0 ELSE duration_ms - wait_ms END';
@@ -297,6 +371,7 @@ function toRow(r: Record<string, unknown>): ExecutionRow {
     failed_node: (r.failed_node as string) ?? null,
     error_message: (r.error_message as string) ?? null,
     error_description: (r.error_description as string) ?? null,
+    error_code: (r.error_code as string) ?? null,
     error_stack: (r.error_stack as string) ?? null,
     error_signature: (r.error_signature as string) ?? null,
     duration_ms: n(r.duration_ms),
@@ -305,6 +380,7 @@ function toRow(r: Record<string, unknown>): ExecutionRow {
     token_count_source: (r.token_count_source as ExecutionRow['token_count_source']) ?? null,
     wait_ms: n(r.wait_ms),
     data_read_at: n(r.data_read_at),
+    review_state: (r.review_state as ExecutionRow['review_state']) ?? null,
     mode: (r.mode as string) ?? null,
     execution_url: (r.execution_url as string) ?? null,
     retry_of: (r.retry_of as string) ?? null,
@@ -385,10 +461,17 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
   if (f.empty_result) {
     clauses.push(EMPTY_RESULT_COND);
   }
+  if (f.reviewed !== undefined) {
+    clauses.push(f.reviewed ? 'review_state IS NOT NULL' : 'review_state IS NULL');
+  }
+  if (f.review_verdict) {
+    clauses.push("review_state IN (?, 'mixed')");
+    params.push(f.review_verdict);
+  }
   if (f.q) {
     // LOWER(...) LIKE keeps behaviour identical on SQLite (case-insensitive LIKE) and Postgres (case-sensitive).
     const like = likePattern(f.q);
-    const cols = ['execution_id', 'workflow_name', 'failed_node', 'error_message', 'error_description', 'outcome_tag', 'correlation_id'];
+    const cols = ['execution_id', 'workflow_name', 'failed_node', 'error_message', 'error_description', 'error_code', 'outcome_tag', 'correlation_id'];
     clauses.push(`(${cols.map((c) => `LOWER(COALESCE(${c}, '')) LIKE ? ESCAPE '\\'`).join(' OR ')})`);
     params.push(...cols.map(() => like));
   }
@@ -397,12 +480,16 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
 
 export class SqlStore implements Store {
   private readonly correlationPaths: string[][];
+  private readonly maskFields: string[];
+  private readonly alertDelayMs: number | undefined;
 
   constructor(
     private readonly db: Driver,
     opts: StoreOptions = {}
   ) {
     this.correlationPaths = opts.correlationPaths ?? parseCorrelationPaths(DEFAULT_CORRELATION_ID_PATHS);
+    this.maskFields = opts.maskFields ?? [];
+    this.alertDelayMs = opts.alertDelayMs;
   }
 
   signatureMigration: SignatureMigration | null = null;
@@ -419,15 +506,18 @@ export class SqlStore implements Store {
     await this.ensureColumn('executions', 'outcome_tag_source', 'TEXT');
     await this.ensureColumn('executions', 'empty_result_json', 'TEXT');
     await this.ensureColumn('executions', 'error_description', 'TEXT');
+    await this.ensureColumn('executions', 'error_code', 'TEXT');
     await this.ensureColumn('executions', 'token_count_estimated', 'INTEGER');
     await this.ensureColumn('executions', 'token_count_source', 'TEXT');
     await this.ensureColumn('executions', 'wait_ms', 'BIGINT');
     await this.ensureColumn('executions', 'data_read_at', 'BIGINT');
+    await this.ensureColumn('executions', 'review_state', 'TEXT');
     // counts stored before the sidecar counted tokens itself were all sent by a workflow
     await this.db.query("UPDATE executions SET token_count_source = 'workflow' WHERE token_count IS NOT NULL AND token_count_source IS NULL");
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_executions_correlation ON executions (correlation_id, ts)');
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_executions_retry_of ON executions (retry_of)');
     await this.migrateSignatures();
+    await this.seedGroupState();
     await this.migrateCorrelation();
     await this.migrateTagSources();
     // successful runs checked before healthy ones were tagged: they are ok
@@ -582,7 +672,7 @@ export class SqlStore implements Store {
 
   /**
    * Error signatures are stored per row, so when the grouping rules change (SIGNATURE_VERSION) they are
-   * recalculated from error_message. Before any row is rewritten, the SQLite file is copied next to itself
+   * recalculated from error_message, error_description and error_code. Before any row is rewritten, the SQLite file is copied next to itself
    * and the old signature of every changed row is saved in signature_backup_v<old version>. Safe to re-run:
    * the version is only recorded once every row is updated, and the backup keeps the first value it saw.
    */
@@ -593,11 +683,11 @@ export class SqlStore implements Store {
       return;
     }
     const from = stored ?? 1; // databases created before versioning hold version 1 signatures
-    const rows = await this.db.query<{ id: unknown; error_message: string | null; error_signature: string | null }>(
-      'SELECT id, error_message, error_signature FROM executions WHERE error_message IS NOT NULL OR error_signature IS NOT NULL'
+    const rows = await this.db.query<{ id: unknown; error_message: string | null; error_description: string | null; error_code: string | null; error_signature: string | null }>(
+      'SELECT id, error_message, error_description, error_code, error_signature FROM executions WHERE error_message IS NOT NULL OR error_signature IS NOT NULL'
     );
     const changes = rows
-      .map((r) => ({ id: Number(r.id), old: r.error_signature ?? null, next: errorSignature(r.error_message) }))
+      .map((r) => ({ id: Number(r.id), old: r.error_signature ?? null, next: errorSignature(r.error_message, r.error_description, r.error_code) }))
       .filter((c) => c.old !== c.next);
     let backupTable: string | null = null;
     let backupFile: string | null = null;
@@ -640,6 +730,7 @@ export class SqlStore implements Store {
       failed_node: ev.failed_node,
       error_message: ev.error_message,
       error_description: ev.error_description,
+      error_code: ev.error_code,
       error_stack: ev.error_stack,
       error_signature: ev.error_signature,
       duration_ms: ev.duration_ms,
@@ -668,11 +759,137 @@ export class SqlStore implements Store {
       ON CONFLICT (execution_id) DO UPDATE SET ${UPSERT_SET}
       RETURNING *`;
     const rows = await this.db.query(sql, COLUMNS.map((c) => values[c]));
-    const row = toRow(rows[0]!);
+    let row = toRow(rows[0]!);
+    // The message, description and code can come from different events (the workflow's report, the Error
+    // Trigger, the run data): the signature is worked out from what the row holds after merging.
+    const signature = errorSignature(row.error_message, row.error_description, row.error_code);
+    if (signature !== row.error_signature && row.error_message) {
+      const [fixed] = await this.db.query('UPDATE executions SET error_signature = ? WHERE id = ? RETURNING *', [signature, row.id]);
+      row = toRow(fixed!);
+    }
+    if (row.error_signature && GROUPED_STATUS.has(row.status) && !NOT_COUNTED_MODES.includes(row.mode as (typeof NOT_COUNTED_MODES)[number])) {
+      await this.trackGroup(row.error_signature, row.failed_node ?? '', row.ts);
+    }
     if (row.execution_id && (row.retry_of || row.correlation_id) && (await this.resolveCorrelation(row.execution_id))) {
       return (await this.getByExecutionId(row.execution_id)) ?? row;
     }
     return row;
+  }
+
+  // ---------------------------------------------------------------- error group state and alerts
+
+  /**
+   * Records the error groups that exist, as open and without alerts: on the first start with group state, and
+   * after the grouping rules change (the groups get new keys). So existing failures never cause an alert.
+   */
+  private async seedGroupState(): Promise<void> {
+    const [meta] = await this.db.query<{ value: string }>("SELECT value FROM sidecar_meta WHERE key = 'error_group_state'");
+    if (meta?.value === String(SIGNATURE_VERSION) && !this.signatureMigration?.changed) {
+      return;
+    }
+    await this.db.query(
+      `INSERT INTO error_group_state (error_signature, failed_node, status, first_seen, last_seen)
+       SELECT error_signature, COALESCE(failed_node, ''), 'open', MIN(ts), MAX(ts) FROM executions
+       WHERE ${GROUPED_ROW} GROUP BY error_signature, COALESCE(failed_node, '')
+       ON CONFLICT (error_signature, failed_node) DO NOTHING`
+    );
+    await this.db.query(
+      `INSERT INTO sidecar_meta (key, value) VALUES ('error_group_state', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [String(SIGNATURE_VERSION)]
+    );
+  }
+
+  /** A failure of a group: a new group, or one marked fixed failing again, gets an alert; a repeat does not. */
+  private async trackGroup(signature: string, node: string, ts: number): Promise<void> {
+    const now = Date.now();
+    const due = this.alertDelayMs === undefined ? null : now + this.alertDelayMs;
+    const kind = (k: AlertKind) => (due === null ? null : k);
+    const inserted = await this.db.query(
+      `INSERT INTO error_group_state (error_signature, failed_node, status, first_seen, last_seen, alert_kind, alert_due_at)
+       VALUES (?, ?, 'open', ?, ?, ?, ?) ON CONFLICT (error_signature, failed_node) DO NOTHING RETURNING status`,
+      [signature, node, ts, ts, kind('new'), due]
+    );
+    if (inserted.length) {
+      return;
+    }
+    // Only a failure after the group was marked fixed reopens it; one reported late (from before) does not.
+    await this.db.query(
+      `UPDATE error_group_state SET
+         status = CASE WHEN status = 'fixed' AND ? > fixed_at THEN 'open' ELSE status END,
+         alert_kind = CASE WHEN status = 'fixed' AND ? > fixed_at THEN ? ELSE alert_kind END,
+         alert_due_at = CASE WHEN status = 'fixed' AND ? > fixed_at THEN ? ELSE alert_due_at END,
+         alert_attempts = CASE WHEN status = 'fixed' AND ? > fixed_at THEN 0 ELSE alert_attempts END,
+         first_seen = CASE WHEN ? < first_seen THEN ? ELSE first_seen END,
+         last_seen = CASE WHEN ? > last_seen THEN ? ELSE last_seen END
+       WHERE error_signature = ? AND failed_node = ?`,
+      [ts, ts, kind('returned'), ts, due, ts, ts, ts, ts, ts, signature, node]
+    );
+  }
+
+  async groupStates(): Promise<ErrorGroupState[]> {
+    return (await this.db.query<Record<string, unknown>>('SELECT * FROM error_group_state ORDER BY last_seen DESC')).map(toGroupState);
+  }
+
+  /**
+   * Marks a group fixed (its next failure reopens it with an alert), or open again (no alert). Returns the
+   * group's state, or null when the sidecar has never seen it.
+   */
+  async setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `UPDATE error_group_state SET status = ?, fixed_at = ?, alert_kind = NULL, alert_due_at = NULL, alert_attempts = 0
+       WHERE error_signature = ? AND failed_node = ? RETURNING *`,
+      [fixed ? 'fixed' : 'open', fixed ? Date.now() : null, signature, failedNode ?? '']
+    );
+    return rows[0] ? toGroupState(rows[0]) : null;
+  }
+
+  /**
+   * Alerts that are due, each checked against the stored runs first: a group whose failures all moved to another
+   * group (its description or code arrived later), or turned out to be manual or sub-workflow runs, is dropped.
+   */
+  async dueAlerts(now = Date.now()): Promise<DueAlert[]> {
+    const due = (await this.db.query<Record<string, unknown>>('SELECT * FROM error_group_state WHERE alert_kind IS NOT NULL AND alert_due_at <= ?', [now])).map(
+      toGroupState
+    );
+    const out: DueAlert[] = [];
+    for (const g of due) {
+      const since = g.alert_kind === 'returned' ? (g.fixed_at ?? 0) : -1;
+      const where = `WHERE ${GROUPED_ROW} AND error_signature = ? AND COALESCE(failed_node, '') = ? AND ts > ?`;
+      const params = [g.error_signature, g.failed_node ?? '', since];
+      const [c] = await this.db.query<Record<string, unknown>>(`SELECT COUNT(*) AS c, COUNT(DISTINCT workflow_id) AS w FROM executions ${where}`, params);
+      const [latest] = await this.db.query(`SELECT * FROM executions ${where} ORDER BY ts DESC, id DESC LIMIT 1`, params);
+      if (!latest || !Number(c?.c)) {
+        // nothing left to alert about: a new group without failures is forgotten, a returned one is fixed again
+        await this.db.query(
+          g.alert_kind === 'new'
+            ? 'DELETE FROM error_group_state WHERE error_signature = ? AND failed_node = ?'
+            : "UPDATE error_group_state SET status = 'fixed', alert_kind = NULL, alert_due_at = NULL, alert_attempts = 0 WHERE error_signature = ? AND failed_node = ?",
+          [g.error_signature, g.failed_node ?? '']
+        );
+        continue;
+      }
+      out.push({ group: g, kind: g.alert_kind!, count: Number(c!.c), workflow_count: Number(c!.w), sample: toRow(latest) });
+    }
+    return out;
+  }
+
+  /** The alert was delivered (sent) or given up on; retryAt: delivery failed, try again then. */
+  async alertDone(g: Pick<ErrorGroupState, 'error_signature' | 'failed_node'>, outcome: { sent: true } | { sent: false; retryAt: number | null }): Promise<void> {
+    const key = [g.error_signature, g.failed_node ?? ''];
+    if (outcome.sent) {
+      await this.db.query(
+        `UPDATE error_group_state SET alert_kind = NULL, alert_due_at = NULL, alert_attempts = 0, alerted_at = ?, alert_count = alert_count + 1
+         WHERE error_signature = ? AND failed_node = ?`,
+        [Date.now(), ...key]
+      );
+    } else if (outcome.retryAt === null) {
+      await this.db.query('UPDATE error_group_state SET alert_kind = NULL, alert_due_at = NULL, alert_attempts = 0 WHERE error_signature = ? AND failed_node = ?', key);
+    } else {
+      await this.db.query('UPDATE error_group_state SET alert_due_at = ?, alert_attempts = alert_attempts + 1 WHERE error_signature = ? AND failed_node = ?', [
+        outcome.retryAt,
+        ...key,
+      ]);
+    }
   }
 
   async list(f: ExecutionFilters): Promise<{ items: ExecutionRow[]; total: number }> {
@@ -944,6 +1161,13 @@ export class SqlStore implements Store {
       and,
       w.params
     );
+    const states = new Map<string, ErrorGroupState>();
+    const sigs = [...new Set(errorGroups.map((r) => String(r.error_signature)))];
+    if (sigs.length) {
+      for (const r of await this.db.query<Record<string, unknown>>(`SELECT * FROM error_group_state WHERE error_signature IN (${sigs.map(() => '?').join(', ')})`, sigs)) {
+        states.set(groupKey(r.error_signature, r.failed_node), toGroupState(r));
+      }
+    }
 
     return {
       total: Number(totals?.total ?? 0),
@@ -977,12 +1201,14 @@ export class SqlStore implements Store {
         first_seen: Number(r.first_seen),
         last_seen: Number(r.last_seen),
         ...(details.get(groupKey(r.error_signature, r.node)) ?? emptyDetails()),
+        state: states.get(groupKey(r.error_signature, r.node))?.status ?? 'open',
+        fixed_at: states.get(groupKey(r.error_signature, r.node))?.fixed_at ?? null,
       })),
     };
   }
 
   /**
-   * Burst and blast radius per error group: the most failures in one minute, and the distinct items the
+   * Burst and blast radius per error group: the most failures within any 60 seconds, and the distinct items the
    * messages name. Items come from the stored error_message, so this also covers rows recorded before it existed.
    */
   private async errorGroupDetails(signatures: string[], and: (cond: string) => string, whereParams: unknown[]): Promise<Map<string, GroupDetails>> {
@@ -992,12 +1218,15 @@ export class SqlStore implements Store {
     }
     const w = and(`error_signature IN (${signatures.map(() => '?').join(', ')})`);
     const params = [...whereParams, ...signatures];
-    // ts - ts % 60000 is the start of the minute on both SQLite and Postgres (integer BIGINT arithmetic).
+    // Rolling 60-second window, not clock minutes: for each failure, the failures of its group from then until
+    // 59 999 ms later. A burst that straddles a minute boundary is counted whole. RANGE with a numeric offset works
+    // on SQLite (3.28+) and Postgres (11+).
     const peaks = await this.db.query<Record<string, unknown>>(
       `SELECT error_signature, node, MAX(c) AS peak FROM (
-         SELECT error_signature, COALESCE(failed_node, '') AS node, COUNT(*) AS c FROM executions ${w}
-         GROUP BY error_signature, COALESCE(failed_node, ''), ts - (ts % 60000)
-       ) per_minute GROUP BY error_signature, node`,
+         SELECT error_signature, COALESCE(failed_node, '') AS node,
+                COUNT(*) OVER (PARTITION BY error_signature, COALESCE(failed_node, '') ORDER BY ts RANGE BETWEEN CURRENT ROW AND ${PEAK_WINDOW_MS - 1} FOLLOWING) AS c
+         FROM executions ${w}
+       ) rolling GROUP BY error_signature, node`,
       params
     );
     // One row per distinct correlation id and message: 10 000 identical failures are a single row here.
@@ -1054,21 +1283,92 @@ export class SqlStore implements Store {
     const cutoffDay = Math.floor(olderThanTs / DAY_MS);
     const [oldest] = await this.db.query<{ ts: unknown }>('SELECT MIN(ts) AS ts FROM executions WHERE ts < ?', [cutoffDay * DAY_MS]);
     if (oldest?.ts !== null && oldest?.ts !== undefined) {
-      await this.rollupDays(Math.floor(Number(oldest.ts) / DAY_MS), cutoffDay - 1);
+      // Reviewed runs stay after their day is pruned: days already saved are not rolled up again from what is left.
+      const [saved] = await this.db.query<{ day: unknown }>('SELECT MAX(day) AS day FROM daily_workflow_totals');
+      const after = saved?.day === null || saved?.day === undefined ? -Infinity : Number(saved.day) + 1;
+      await this.rollupDays(Math.max(Math.floor(Number(oldest.ts) / DAY_MS), after), cutoffDay - 1);
     }
     if (dailyKeepFromTs !== undefined) {
       await this.db.query('DELETE FROM daily_workflow_totals WHERE day < ?', [Math.floor(dailyKeepFromTs / DAY_MS)]);
     }
-    const rows = await this.db.query('DELETE FROM executions WHERE ts < ? RETURNING id', [cutoffDay * DAY_MS]);
+    // Reviewed runs are kept until their reviews are deleted.
+    const rows = await this.db.query('DELETE FROM executions WHERE ts < ? AND review_state IS NULL RETURNING id', [cutoffDay * DAY_MS]);
     olderThanTs = cutoffDay * DAY_MS;
     // Same retention for captured webhook requests: by age, and when their summary row is gone.
     await this.db.query(
-      `DELETE FROM webhook_payloads WHERE ts < ?
+      `DELETE FROM webhook_payloads WHERE (ts < ? AND NOT EXISTS (
+           SELECT 1 FROM executions e WHERE e.execution_id = webhook_payloads.execution_id AND e.review_state IS NOT NULL))
          OR NOT EXISTS (SELECT 1 FROM executions e WHERE e.execution_id = webhook_payloads.execution_id)
        RETURNING execution_id`,
       [olderThanTs]
     );
     return rows.length;
+  }
+
+  /**
+   * Saves (creates or replaces) the review of one AI answer; the run must be stored. Returns null when it is not.
+   * The prompt, answer, corrected answer and note are masked first (emails, phone numbers, card numbers,
+   * secrets and MASK_FIELDS values): the original text is never stored.
+   */
+  async saveReview(input: ReviewInput): Promise<Review | null> {
+    const mask = (s: string | null) => maskText(s, this.maskFields);
+    const r = { ...input, prompt: mask(input.prompt), answer: mask(input.answer), corrected_answer: mask(input.corrected_answer), note: mask(input.note) };
+    const run = await this.getByExecutionId(r.execution_id);
+    if (!run) {
+      return null;
+    }
+    const now = Date.now();
+    await this.db.query(
+      `INSERT INTO reviews (execution_id, node_name, run_index, verdict, corrected_answer, note, prompt, answer, model, workflow_id, workflow_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (execution_id, node_name, run_index) DO UPDATE SET
+         verdict = excluded.verdict, corrected_answer = excluded.corrected_answer, note = excluded.note,
+         prompt = COALESCE(reviews.prompt, excluded.prompt), answer = COALESCE(reviews.answer, excluded.answer),
+         model = COALESCE(reviews.model, excluded.model), workflow_id = excluded.workflow_id,
+         workflow_name = excluded.workflow_name, updated_at = excluded.updated_at`,
+      [r.execution_id, r.node_name, r.run_index, r.verdict, r.corrected_answer, r.note, r.prompt, r.answer, r.model, run.workflow_id, run.workflow_name, now, now]
+    );
+    await this.refreshReviewState(r.execution_id);
+    return (await this.reviews(r.execution_id)).find((x) => x.node_name === r.node_name && x.run_index === r.run_index) ?? null;
+  }
+
+  async reviews(executionId: string): Promise<Review[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM reviews WHERE execution_id = ? ORDER BY node_name, run_index', [executionId]);
+    return rows.map((r) => ({
+      execution_id: String(r.execution_id),
+      node_name: String(r.node_name),
+      run_index: Number(r.run_index),
+      verdict: (r.verdict as Review['verdict']) ?? null,
+      corrected_answer: (r.corrected_answer as string) ?? null,
+      note: (r.note as string) ?? null,
+      prompt: (r.prompt as string) ?? null,
+      answer: (r.answer as string) ?? null,
+      model: (r.model as string) ?? null,
+      workflow_id: (r.workflow_id as string) ?? null,
+      workflow_name: (r.workflow_name as string) ?? null,
+      created_at: Number(r.created_at),
+      updated_at: Number(r.updated_at),
+    }));
+  }
+
+  /** Deletes one review, or every review of the run when no node is given. Returns how many were deleted. */
+  async deleteReviews(executionId: string, node?: { node_name: string; run_index: number }): Promise<number> {
+    const rows = node
+      ? await this.db.query('DELETE FROM reviews WHERE execution_id = ? AND node_name = ? AND run_index = ? RETURNING execution_id', [
+          executionId,
+          node.node_name,
+          node.run_index,
+        ])
+      : await this.db.query('DELETE FROM reviews WHERE execution_id = ? RETURNING execution_id', [executionId]);
+    await this.refreshReviewState(executionId);
+    return rows.length;
+  }
+
+  private async refreshReviewState(executionId: string): Promise<void> {
+    const verdicts = (await this.db.query<{ verdict: string | null }>('SELECT verdict FROM reviews WHERE execution_id = ?', [executionId])).map((r) => r.verdict);
+    const marked = new Set(verdicts.filter((v): v is ReviewVerdict => v === 'good' || v === 'bad'));
+    const state: ReviewState | null = !verdicts.length ? null : marked.size === 2 ? 'mixed' : marked.size === 1 ? [...marked][0]! : 'noted';
+    await this.db.query('UPDATE executions SET review_state = ?, updated_at = ? WHERE execution_id = ?', [state, Date.now(), executionId]);
   }
 
   async savePayload(p: WebhookPayload): Promise<void> {

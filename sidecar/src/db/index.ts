@@ -66,9 +66,21 @@ export function postgresDriver(connectionString: string): Driver {
   };
 }
 
-export async function createStore(opts: { databaseUrl?: string; sqlitePath: string; correlationIdPaths?: string[][] }): Promise<Store> {
+export async function createStore(opts: {
+  databaseUrl?: string;
+  sqlitePath: string;
+  correlationIdPaths?: string[][];
+  maskFields?: string[];
+  /** Alerts are queued only when a webhook is set. */
+  alertWebhookUrl?: string;
+  alertDelayMs?: number;
+}): Promise<Store> {
   const driver = opts.databaseUrl ? postgresDriver(opts.databaseUrl) : sqliteDriver(opts.sqlitePath);
-  const store = new SqlStore(driver, { correlationPaths: opts.correlationIdPaths });
+  const store = new SqlStore(driver, {
+    correlationPaths: opts.correlationIdPaths,
+    maskFields: opts.maskFields,
+    alertDelayMs: opts.alertWebhookUrl ? (opts.alertDelayMs ?? 60_000) : undefined,
+  });
   await store.init();
   return store;
 }

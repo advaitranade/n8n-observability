@@ -25,6 +25,8 @@ export interface TelemetryEvent {
   error_message: string | null;
   /** n8n's longer explanation of the error (e.g. "The model `x` has been deprecated"), when it differs from the message. */
   error_description: string | null;
+  /** n8n's error code (httpCode, or code such as ECONNREFUSED), or the error_code a workflow sent. */
+  error_code: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
@@ -57,6 +59,8 @@ export interface ExecutionRow {
   error_message: string | null;
   /** n8n's longer explanation of the error (e.g. "The model `x` has been deprecated"), when it differs from the message. */
   error_description: string | null;
+  /** n8n's error code (httpCode, or code such as ECONNREFUSED), or the error_code a workflow sent. */
+  error_code: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
@@ -72,6 +76,8 @@ export interface ExecutionRow {
   wait_ms: number | null;
   /** When the sidecar read the run's execution data from n8n (null: not yet). */
   data_read_at: number | null;
+  /** Set while the run has reviews: such runs are kept until their reviews are deleted. */
+  review_state: ReviewState | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
@@ -106,10 +112,66 @@ export interface ExecutionFilters {
   correlation_id?: string;
   /** Only runs with an empty result (empty steps found, or tagged empty_result). */
   empty_result?: boolean;
+  /** true: only reviewed runs; false: only runs without a review. */
+  reviewed?: boolean;
+  /** Only runs with an AI answer marked good (or bad). */
+  review_verdict?: ReviewVerdict;
   q?: string;
   limit: number;
   offset: number;
 }
+
+/** What the sidecar remembers per error group (signature and failed node), for alerts and "mark fixed". */
+export interface ErrorGroupState {
+  error_signature: string;
+  failed_node: string | null;
+  status: 'open' | 'fixed';
+  first_seen: number;
+  last_seen: number;
+  fixed_at: number | null;
+  /** Alert waiting to be sent: new (first failure of the group) or returned (failed after being marked fixed). */
+  alert_kind: AlertKind | null;
+  alert_due_at: number | null;
+  alerted_at: number | null;
+  alert_count: number;
+  alert_attempts: number;
+}
+
+export type AlertKind = 'new' | 'returned';
+
+/** A due alert, checked to still hold, with the latest failure of its group. */
+export interface DueAlert {
+  group: ErrorGroupState;
+  kind: AlertKind;
+  /** Failures of the group: since it was first seen (new) or since it was marked fixed (returned). */
+  count: number;
+  workflow_count: number;
+  sample: ExecutionRow;
+}
+
+export type ReviewVerdict = 'good' | 'bad';
+/** A run's reviews at a glance: good / bad (all marked answers agree), mixed, or noted (notes or corrections only). */
+export type ReviewState = ReviewVerdict | 'mixed' | 'noted';
+
+/** A person's review of one AI answer (one LLM call: a node's run) in a run. */
+export interface Review {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  verdict: ReviewVerdict | null;
+  corrected_answer: string | null;
+  note: string | null;
+  /** The prompt and answer as they were when the review was saved, so they outlive n8n's execution data. */
+  prompt: string | null;
+  answer: string | null;
+  model: string | null;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export type ReviewInput = Pick<Review, 'execution_id' | 'node_name' | 'run_index' | 'verdict' | 'corrected_answer' | 'note' | 'prompt' | 'answer' | 'model'>;
 
 export interface Stats {
   total: number;
@@ -138,7 +200,7 @@ export interface Stats {
     workflow_count: number;
     first_seen: number;
     last_seen: number;
-    /** Most failures of this group within one clock minute. */
+    /** Most failures of this group within any 60 seconds (a rolling window, not clock minutes). */
     peak_per_minute: number;
     /** Distinct items: the correlation id of each run, else the item named in its error message (see errorItem); null when there is none. */
     distinct_items: number | null;
@@ -148,6 +210,10 @@ export interface Stats {
     unidentified_count: number;
     /** True when the group had too many distinct messages to read them all; item figures are then a lower bound. */
     items_sampled: boolean;
+    /** open, or fixed (marked fixed by a person; it opens again, with an alert, when it fails after that). */
+    state: ErrorGroupState['status'];
+    /** When it was last marked fixed; kept when the group returns. */
+    fixed_at: number | null;
   }>;
   total_tokens: number;
   /** Runs with a token_count; 0 means there is no token total to show. */

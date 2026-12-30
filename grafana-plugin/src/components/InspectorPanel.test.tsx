@@ -381,3 +381,75 @@ describe('InspectorPanel counting and waiting', () => {
     expect(screen.getByTestId('stat-duration')).not.toHaveTextContent(/without waiting/);
   });
 });
+
+describe('InspectorPanel reviews', () => {
+  it('filters reviewed runs and marks them in the table', async () => {
+    const fetchMock = jest.fn(async (url: string) => {
+      if (url.includes('/api/executions')) {
+        const p = new URL(url).searchParams;
+        const reviewed = { ...row, review_state: 'bad' as const };
+        return jsonResponse(p.get('review_verdict') === 'bad' ? { total: 1, items: [reviewed] } : { total: 2, items: [reviewed, okRow] });
+      }
+      return jsonResponse(stats);
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    renderPanel();
+    expect(await screen.findByTestId('review-mark')).toHaveTextContent('bad');
+    expect(screen.getAllByTestId('review-mark')).toHaveLength(1);
+
+    const input = screen.getByLabelText('Review filter');
+    fireEvent.click(input);
+    fireEvent.change(input, { target: { value: 'Bad' } });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      const last = [...fetchMock.mock.calls].reverse().find(([u]) => String(u).includes('/api/executions'))!;
+      expect(new URL(String(last[0])).searchParams.get('review_verdict')).toBe('bad');
+    });
+    expect(screen.getByTestId('review-filter-chip')).toHaveTextContent('Bad answers');
+    fireEvent.click(within(screen.getByTestId('review-filter-chip')).getByRole('button'));
+    await waitFor(() => expect(screen.queryByTestId('review-filter-chip')).not.toBeInTheDocument());
+    const last = [...fetchMock.mock.calls].reverse().find(([u]) => String(u).includes('/api/executions'))!;
+    expect(new URL(String(last[0])).searchParams.has('review_verdict')).toBe(false);
+  });
+});
+
+describe('InspectorPanel error group status', () => {
+  it('marks a group fixed and reopens it, without opening the group', async () => {
+    let groupState: 'open' | 'fixed' = 'open';
+    const sent: Array<{ method: string; body: unknown }> = [];
+    const fetchMock = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/error-groups/state')) {
+        const body = JSON.parse(String(init!.body)) as { fixed: boolean };
+        sent.push({ method: init!.method!, body });
+        groupState = body.fixed ? 'fixed' : 'open';
+        return jsonResponse({ status: groupState, fixed_at: body.fixed ? 1766225000000 : null });
+      }
+      if (url.includes('/api/executions')) {
+        return jsonResponse({ total: 0, items: [] });
+      }
+      return jsonResponse({
+        ...stats,
+        error_groups: stats.error_groups.map((g, i) => (i === 0 ? { ...g, state: groupState, fixed_at: groupState === 'fixed' ? 1766225000000 : null } : { ...g, state: 'open', fixed_at: null })),
+      });
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    renderPanel({ defaultView: 'groups' });
+    const first = (await screen.findAllByTestId('error-group-row'))[0]!;
+    expect(within(first).getByTestId('group-state')).toHaveTextContent('openMark fixed');
+    fireEvent.click(within(first).getByTestId('group-fix-toggle'));
+    await waitFor(() => expect(within(screen.getAllByTestId('error-group-row')[0]!).getByTestId('group-state')).toHaveTextContent('fixedReopen'));
+    expect(sent[0]).toEqual({ method: 'PUT', body: { error_signature: stats.error_groups[0]!.error_signature, failed_node: stats.error_groups[0]!.failed_node ?? null, fixed: true } });
+    // the click did not drill into the group
+    expect(screen.getAllByTestId('error-group-row').length).toBeGreaterThan(0);
+    fireEvent.click(within(screen.getAllByTestId('error-group-row')[0]!).getByTestId('group-fix-toggle'));
+    await waitFor(() => expect(sent[1]?.body).toMatchObject({ fixed: false }));
+  });
+
+  it('shows no status column for an older sidecar', async () => {
+    global.fetch = jest.fn(async (url: string) => (url.includes('/api/executions') ? jsonResponse({ total: 0, items: [] }) : jsonResponse(stats))) as unknown as typeof fetch;
+    renderPanel({ defaultView: 'groups' });
+    await screen.findAllByTestId('error-group-row');
+    expect(screen.queryByTestId('group-state')).not.toBeInTheDocument();
+  });
+});

@@ -1,5 +1,6 @@
 import { DEFAULT_CORRELATION_ID_PATHS, parseCorrelationPaths } from './correlation.js';
 import { parseResultWorkflows, type ResultWorkflow } from './emptyResult.js';
+import { parseMaskFields } from './privacy.js';
 
 export interface Config {
   port: number;
@@ -36,6 +37,16 @@ export interface Config {
   webhookMaxBodyBytes: number;
   /** Where to find a run's correlation id in its webhook request (CORRELATION_ID_PATHS), first match wins. */
   correlationIdPaths: string[][];
+  /** Extra field names whose values are masked in saved prompts, answers and webhook requests (MASK_FIELDS). */
+  maskFields: string[];
+  /** n8n webhook called when an error group is new or returns after being marked fixed (ALERT_WEBHOOK_URL). Unset: no alerts. */
+  alertWebhookUrl?: string;
+  /** Sent as X-Alert-Token (ALERT_WEBHOOK_TOKEN). */
+  alertWebhookToken?: string;
+  /** Wait before an alert is sent, so a failure that turns out to belong to another group is not alerted (ALERT_DELAY_MS, default 60 s). */
+  alertDelayMs: number;
+  /** Dashboard link put in alerts (ALERT_DASHBOARD_URL). */
+  alertDashboardUrl?: string;
   /** Check successful runs for empty AI answers and empty final results (EMPTY_RESULT_CHECK, on by default). */
   emptyResultCheck: boolean;
   /** Count each run's tokens from its execution data when the workflow sends none (TOKEN_COUNT_CHECK, default on). */
@@ -61,6 +72,23 @@ function int(v: string | undefined, fallback: number): number {
   }
   const n = Number.parseInt(v, 10);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/** An http(s) URL, or undefined when unset; anything else stops the sidecar with a clear message. */
+function httpUrl(v: string | undefined, name: string): string | undefined {
+  if (!v || !v.trim()) {
+    return undefined;
+  }
+  let u: URL;
+  try {
+    u = new URL(v.trim());
+  } catch {
+    throw new Error(`${name} is not a valid URL`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`${name} must be an http or https URL`);
+  }
+  return u.toString();
 }
 
 function trimSlash(v: string | undefined): string | undefined {
@@ -90,6 +118,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webhookMaxBodyBytes: int(env.WEBHOOK_MAX_BODY_BYTES, 262_144),
     // set CORRELATION_ID_PATHS= (empty) to read no correlation id from webhook requests
     correlationIdPaths: parseCorrelationPaths(env.CORRELATION_ID_PATHS ?? DEFAULT_CORRELATION_ID_PATHS),
+    maskFields: parseMaskFields(env.MASK_FIELDS),
+    alertWebhookUrl: httpUrl(env.ALERT_WEBHOOK_URL, 'ALERT_WEBHOOK_URL'),
+    alertWebhookToken: env.ALERT_WEBHOOK_TOKEN || undefined,
+    alertDelayMs: Math.max(0, int(env.ALERT_DELAY_MS, 60_000)),
+    alertDashboardUrl: httpUrl(env.ALERT_DASHBOARD_URL, 'ALERT_DASHBOARD_URL'),
     emptyResultCheck: !/^(0|false|no|off)$/i.test(env.EMPTY_RESULT_CHECK ?? ''),
     tokenCountCheck: !/^(0|false|no|off)$/i.test(env.TOKEN_COUNT_CHECK ?? ''),
     waitTimeCheck: !/^(0|false|no|off)$/i.test(env.WAIT_TIME_CHECK ?? ''),

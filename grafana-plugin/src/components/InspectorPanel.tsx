@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { css, cx } from '@emotion/css';
 import type { GrafanaTheme2, PanelProps } from '@grafana/data';
-import { Alert, Badge, Button, type ComboboxOption, Icon, IconButton, Input, MultiCombobox, RadioButtonGroup, Spinner, Tooltip, useStyles2 } from '@grafana/ui';
+import { Alert, Badge, Button, Combobox, type ComboboxOption, Icon, IconButton, Input, MultiCombobox, RadioButtonGroup, Spinner, Tooltip, useStyles2 } from '@grafana/ui';
 import { SidecarClient } from '../api';
 import {
   STATUS_OPTIONS,
@@ -17,7 +17,7 @@ import {
   statusColor,
   type SortKey,
 } from '../format';
-import type { ExecutionList, ExecutionRow, InspectorOptions, Stats, ViewMode } from '../types';
+import type { ExecutionList, ExecutionQuery, ExecutionRow, InspectorOptions, ReviewState, Stats, ViewMode } from '../types';
 import { ExecutionDrawer } from './ExecutionDrawer';
 import { ESTIMATE_NOTE, TokenCount, tokenLabel } from './TokenCount';
 
@@ -27,6 +27,22 @@ type Props = PanelProps<InspectorOptions>;
 const WIDE_PANEL = 1400;
 
 const toOptions = (values: string[]): Array<ComboboxOption<string>> => values.map((v) => ({ label: v, value: v }));
+
+type ReviewFilter = 'reviewed' | 'good' | 'bad' | 'not_reviewed';
+const REVIEW_OPTIONS: Array<ComboboxOption<ReviewFilter>> = [
+  { label: 'Reviewed', value: 'reviewed', description: 'Runs with at least one reviewed AI answer' },
+  { label: 'Good answers', value: 'good', description: 'Runs with an answer marked good' },
+  { label: 'Bad answers', value: 'bad', description: 'Runs with an answer marked bad' },
+  { label: 'Not reviewed', value: 'not_reviewed', description: 'Runs without a review' },
+];
+const reviewQuery = (f: ReviewFilter | undefined): Pick<ExecutionQuery, 'reviewed' | 'review_verdict'> =>
+  f === 'reviewed' ? { reviewed: true } : f === 'not_reviewed' ? { reviewed: false } : f ? { review_verdict: f } : {};
+const REVIEW_BADGE: Record<ReviewState, { text: string; color: 'green' | 'red' | 'orange' | 'blue' }> = {
+  good: { text: 'good', color: 'green' },
+  bad: { text: 'bad', color: 'red' },
+  mixed: { text: 'mixed', color: 'orange' },
+  noted: { text: 'noted', color: 'blue' },
+};
 
 function useDebounced<T>(value: T, ms: number): T {
   const [v, setV] = useState(value);
@@ -62,6 +78,8 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   const [correlation, setCorrelation] = useState<string | undefined>();
   /** Only runs with an empty result. */
   const [emptyOnly, setEmptyOnly] = useState(false);
+  /** Reviewed runs, runs with a good or bad answer, or runs without a review. */
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter | undefined>();
   const [search, setSearch] = useState('');
   const q = useDebounced(search.trim(), 300);
   const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'ts', dir: 'desc' });
@@ -74,9 +92,9 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   const effectiveWorkflows = workflows.length ? workflows : fixedWorkflows;
 
   // Pagination is tied to the filter set: any filter/time change implicitly returns to page 1.
-  const filterKey = JSON.stringify([from, to, status, effectiveWorkflows, outcomes, signature, nodeKey, item, correlation, emptyOnly, q, pageSize]);
+  const filterKey = JSON.stringify([from, to, status, effectiveWorkflows, outcomes, signature, nodeKey, item, correlation, emptyOnly, reviewFilter ?? null, q, pageSize]);
   // Uses the *raw* range ("now-24h") so a dashboard auto-refresh does not throw the user back to page 1.
-  const pageKey = JSON.stringify([String(timeRange.raw.from), String(timeRange.raw.to), status, effectiveWorkflows, outcomes, signature, nodeKey, item, correlation, emptyOnly, q, pageSize]);
+  const pageKey = JSON.stringify([String(timeRange.raw.from), String(timeRange.raw.to), status, effectiveWorkflows, outcomes, signature, nodeKey, item, correlation, emptyOnly, reviewFilter ?? null, q, pageSize]);
   const [page, setPage] = useState<{ key: string; offset: number }>({ key: pageKey, offset: 0 });
   const offset = page.key === pageKey ? page.offset : 0;
   const setOffset = (o: number) => setPage({ key: pageKey, offset: o });
@@ -103,7 +121,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
 
   useEffect(() => {
     const ac = new AbortController();
-    const [f, t, st, wf, oc, sig, nk, itm, corr, emp, query, limit] = JSON.parse(filterKey) as [
+    const [f, t, st, wf, oc, sig, nk, itm, corr, emp, rev, query, limit] = JSON.parse(filterKey) as [
       number,
       number,
       string[],
@@ -114,12 +132,13 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
       string | undefined,
       string | undefined,
       boolean,
+      ReviewFilter | null,
       string,
       number,
     ];
     const failedNode = nk === 0 ? undefined : nk[0];
     Promise.all([
-      client.executions({ from: f, to: t, status: st, workflow: wf, outcome_tag: oc, error_signature: sig ?? undefined, failed_node: failedNode, error_item: itm ?? undefined, correlation_id: corr ?? undefined, empty_result: emp || undefined, q: query || undefined, limit, offset }, ac.signal),
+      client.executions({ from: f, to: t, status: st, workflow: wf, outcome_tag: oc, error_signature: sig ?? undefined, failed_node: failedNode, error_item: itm ?? undefined, correlation_id: corr ?? undefined, empty_result: emp || undefined, ...reviewQuery(rev ?? undefined), q: query || undefined, limit, offset }, ac.signal),
       client.stats({ from: f, to: t, workflow: wf }, ac.signal),
     ])
       .then(([l, s]) => setResult({ key: requestKey, list: l, stats: s, error: null }))
@@ -152,8 +171,23 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   }, [setSort]);
 
   const errorCount = stats?.by_status.find((s) => s.status === 'error')?.count ?? 0;
+  const hasGroupState = (stats?.error_groups ?? []).some((g) => g.state !== undefined);
+  const [groupBusy, setGroupBusy] = useState<string | null>(null);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const toggleFixed = async (signature: string, failedNode: string | null, fixed: boolean) => {
+    setGroupBusy(`${signature}\u0000${failedNode ?? ''}`);
+    setGroupError(null);
+    try {
+      await client.setGroupFixed(signature, failedNode, fixed);
+      setTick((n) => n + 1);
+    } catch (e) {
+      setGroupError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGroupBusy(null);
+    }
+  };
   const notCounted = stats?.not_counted ? stats.not_counted.manual + stats.not_counted.sub_workflow : 0;
-  const hasFilters = status.length || workflows.length || outcomes.length || signature || item || correlation || emptyOnly || search;
+  const hasFilters = status.length || workflows.length || outcomes.length || signature || item || correlation || emptyOnly || reviewFilter || search;
 
   // The example column only fits on wide panels; otherwise it moves into the pattern's tooltip.
   const showExample = width >= WIDE_PANEL;
@@ -176,6 +210,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
     setItem(undefined);
     setSearch('');
     setEmptyOnly(false);
+    setReviewFilter(undefined);
     setCorrelation(id);
     setSelected(null);
     setView('executions');
@@ -286,6 +321,21 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
             Empty results ({formatNumber(stats.empty_result_count)})
           </Button>
         )}
+        <div className={styles.filter}>
+          <Combobox<ReviewFilter>
+            placeholder="Reviewed"
+            options={REVIEW_OPTIONS}
+            value={reviewFilter ?? null}
+            onChange={(o) => {
+              setReviewFilter(o?.value);
+              setView('executions');
+            }}
+            isClearable
+            width={20}
+            aria-label="Review filter"
+            data-testid="review-filter"
+          />
+        </div>
         <Input
           className={styles.search}
           prefix={<Icon name="search" />}
@@ -309,6 +359,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
               setItem(undefined);
               setCorrelation(undefined);
               setEmptyOnly(false);
+              setReviewFilter(undefined);
               setSearch('');
             }}
           >
@@ -320,7 +371,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
         <IconButton name="sync" tooltip="Refresh" onClick={() => setTick((n) => n + 1)} />
       </div>
 
-      {(signature || correlation || emptyOnly) && view === 'executions' && (
+      {(signature || correlation || emptyOnly || reviewFilter) && view === 'executions' && (
         <div className={styles.signatureChip}>
           {signature && (
             <>
@@ -360,9 +411,20 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
               <IconButton name="times" size="sm" tooltip="Remove empty result filter" onClick={() => setEmptyOnly(false)} />
             </span>
           )}
+          {reviewFilter && (
+            <span data-testid="review-filter-chip">
+              <Icon name="comment-alt" /> {REVIEW_OPTIONS.find((o) => o.value === reviewFilter)?.label}
+              <IconButton name="times" size="sm" tooltip="Remove review filter" onClick={() => setReviewFilter(undefined)} />
+            </span>
+          )}
         </div>
       )}
 
+      {groupError && (
+        <Alert severity="error" title="Could not change the error group" className={styles.alert} onRemove={() => setGroupError(null)}>
+          {groupError}
+        </Alert>
+      )}
       {error && (
         <Alert severity="error" title="Telemetry sidecar request failed" className={styles.alert}>
           {error}
@@ -410,6 +472,11 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                   </td>
                   <td className={styles.td}>
                     {r.outcome_tag ? <Badge text={r.outcome_tag} color={outcomeColor(r.outcome_tag)} /> : '—'}
+                    {r.review_state && REVIEW_BADGE[r.review_state] && (
+                      <span className={styles.reviewMark} data-testid="review-mark">
+                        <Badge text={REVIEW_BADGE[r.review_state].text} color={REVIEW_BADGE[r.review_state].color} icon="comment-alt" tooltip="Reviewed: kept until its reviews are deleted" />
+                      </span>
+                    )}
                     {r.empty_result?.length && r.outcome_tag !== 'empty_result' ? (
                       <Tooltip content={`Empty result: ${r.empty_result.map((f) => `${f.node} (${f.reason})`).join(', ')}`}>
                         <span className={styles.emptyMark} aria-label="Empty result" data-testid="empty-mark">
@@ -468,6 +535,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                 <th className={styles.th}>Top items</th>
                 <th className={cx(styles.th, styles.num)}>Workflows</th>
                 <th className={styles.th}>First / last seen</th>
+                {hasGroupState && <th className={styles.th}>Status</th>}
               </tr>
             </thead>
             <tbody>
@@ -538,11 +606,44 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                     <div title="First seen">{g.first_seen === undefined ? '—' : formatTimestamp(g.first_seen)}</div>
                     <div title="Last seen">{formatTimestamp(g.last_seen)}</div>
                   </td>
+                  {hasGroupState && (
+                    <td className={styles.td} data-testid="group-state">
+                      <div className={styles.groupState}>
+                        {g.state === 'fixed' ? (
+                          <Badge
+                            text="fixed"
+                            color="green"
+                            icon="check"
+                            tooltip={`Marked fixed ${g.fixed_at ? formatTimestamp(g.fixed_at) : ''}. If it fails again it opens again and sends an alert (when alerts are set up).`}
+                          />
+                        ) : (
+                          <Badge
+                            text="open"
+                            color="orange"
+                            tooltip={g.fixed_at ? `Failed again after it was marked fixed ${formatTimestamp(g.fixed_at)}` : 'Not marked fixed'}
+                          />
+                        )}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          fill="text"
+                          disabled={groupBusy === `${g.error_signature}\u0000${g.failed_node ?? ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void toggleFixed(g.error_signature, g.failed_node ?? null, g.state !== 'fixed');
+                          }}
+                          data-testid="group-fix-toggle"
+                        >
+                          {g.state === 'fixed' ? 'Reopen' : 'Mark fixed'}
+                        </Button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
               {!loading && (stats?.error_groups.length ?? 0) === 0 && !error && (
                 <tr>
-                  <td colSpan={showExample ? 6 : 5} className={styles.empty}>
+                  <td colSpan={(showExample ? 6 : 5) + (hasGroupState ? 1 : 0)} className={styles.empty}>
                     No errors in this time range 🎉
                   </td>
                 </tr>
@@ -621,6 +722,8 @@ const getStyles = (theme: GrafanaTheme2) => ({
   statActive: css({ borderColor: theme.colors.primary.border, boxShadow: `inset 0 0 0 1px ${theme.colors.primary.border}` }),
   errorDetail: css({ color: theme.colors.text.secondary }),
   emptyMark: css({ marginLeft: theme.spacing(0.5), color: theme.colors.warning.text }),
+  reviewMark: css({ marginLeft: theme.spacing(0.5) }),
+  groupState: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(0.5), whiteSpace: 'nowrap' }),
   statHint: css({ marginLeft: theme.spacing(1), fontSize: theme.typography.bodySmall.fontSize, color: theme.colors.text.secondary }),
   toolbar: css({ display: 'flex', gap: theme.spacing(1), alignItems: 'center', flexWrap: 'wrap' }),
   filter: css({ minWidth: 0 }),

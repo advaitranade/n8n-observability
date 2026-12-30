@@ -16,6 +16,8 @@ export interface BackfillOptions {
   webhookData?: boolean;
   webhookMaxBodyBytes?: number;
   correlationPaths?: string[][];
+  /** Extra field names masked in saved webhook requests (MASK_FIELDS). */
+  maskFields?: string[];
   log?: (msg: string) => void;
 }
 
@@ -107,6 +109,7 @@ export async function runBackfill(store: Store, n8n: N8nClient, opts: BackfillOp
             const payload = extractWebhookPayload(full, full.workflowData ?? null, {
               maxBodyBytes: opts.webhookMaxBodyBytes ?? 262_144,
               correlationPaths: opts.correlationPaths,
+              maskFields: opts.maskFields,
             });
             if (payload) {
               await store.savePayload(payload);

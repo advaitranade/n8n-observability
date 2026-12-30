@@ -34,6 +34,8 @@ export interface ExecutionRow {
   error_message: string | null;
   /** n8n's longer explanation of the error, when it differs from the message. Absent on older sidecars. */
   error_description?: string | null;
+  /** n8n's error code (httpCode, ECONNREFUSED, ...), part of the error group. Absent on older sidecars. */
+  error_code?: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
@@ -51,6 +53,8 @@ export interface ExecutionRow {
   correlation_source?: 'ingest' | 'retry' | 'webhook' | null;
   /** Empty steps found in the successful run ([] when none); null or absent when it was not checked. */
   empty_result?: EmptyFinding[] | null;
+  /** Set while the run has reviews (kept until they are deleted). Absent on older sidecars. */
+  review_state?: ReviewState | null;
   metadata: unknown;
   has_error_event: boolean;
   has_run_event: boolean;
@@ -171,6 +175,39 @@ export interface Inspection {
   n8n_url: string | null;
 }
 
+export type ReviewVerdict = 'good' | 'bad';
+export type ReviewState = ReviewVerdict | 'mixed' | 'noted';
+
+/** A person's review of one AI answer (GET /api/executions/:id/reviews). */
+export interface Review {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  verdict: ReviewVerdict | null;
+  corrected_answer: string | null;
+  note: string | null;
+  /** The prompt and answer as they were when the review was first saved. */
+  prompt: string | null;
+  answer: string | null;
+  model: string | null;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ReviewInput {
+  node_name: string;
+  run_index: number;
+  verdict: ReviewVerdict | null;
+  corrected_answer: string | null;
+  note: string | null;
+  /** What the drawer showed; the sidecar uses n8n's own copy when n8n still has the run. */
+  prompt?: string | null;
+  answer?: string | null;
+  model?: string | null;
+}
+
 export interface ExecutionQuery {
   from?: number;
   to?: number;
@@ -186,6 +223,10 @@ export interface ExecutionQuery {
   correlation_id?: string;
   /** Only runs with an empty result. */
   empty_result?: boolean;
+  /** true: reviewed runs only; false: runs without a review. */
+  reviewed?: boolean;
+  /** Runs with an answer marked good (or bad). */
+  review_verdict?: ReviewVerdict;
   q?: string;
   limit?: number;
   offset?: number;
@@ -230,4 +271,7 @@ export interface ErrorGroup {
   unidentified_count?: number;
   /** Item figures are a lower bound (too many distinct messages to read them all). */
   items_sampled?: boolean;
+  /** open, or fixed (marked fixed; it opens again, with an alert, when it fails after that). Absent on older sidecars. */
+  state?: 'open' | 'fixed';
+  fixed_at?: number | null;
 }

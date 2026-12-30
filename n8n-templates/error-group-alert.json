@@ -1,0 +1,63 @@
+{
+  "name": "Error Group Alert (from the telemetry sidecar)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "n8n-error-group-alert",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10001",
+      "name": "Alert from sidecar",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10001"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10011",
+              "name": "text",
+              "value": "={{ ($json.body.event === 'error_group.new' ? 'NEW ERROR: ' : 'BACK AFTER FIX: ') + $json.body.summary + '\\n' + $json.body.failures + ($json.body.failures === 1 ? ' failure' : ' failures') + ' in ' + $json.body.workflows + ($json.body.workflows === 1 ? ' workflow' : ' workflows') + ', latest ' + $json.body.latest.at + ($json.body.latest.error_message ? '\\n' + $json.body.latest.error_message : '') + ($json.body.latest.n8n_url ? '\\n' + $json.body.latest.n8n_url : '') + ($json.body.dashboard_url ? '\\n' + $json.body.dashboard_url : '') }}",
+              "type": "string"
+            },
+            {
+              "id": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10012",
+              "name": "event",
+              "value": "={{ $json.body.event }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10002",
+      "name": "Alert message",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {},
+      "id": "4b1f6c2e-7a10-4d8e-9c3a-5e2f00a10003",
+      "name": "Send it (replace with Slack, email, Teams...)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [480, 0]
+    }
+  ],
+  "connections": {
+    "Alert from sidecar": { "main": [[{ "node": "Alert message", "type": "main", "index": 0 }]] },
+    "Alert message": { "main": [[{ "node": "Send it (replace with Slack, email, Teams...)", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "notes": "Receives one POST per error group when it first appears (event error_group.new) or fails again after being marked fixed (error_group.returned); never for repeats. Set a Header Auth credential with name X-Alert-Token and the same value as the sidecar's ALERT_WEBHOOK_TOKEN. Set ALERT_WEBHOOK_URL to this workflow's production URL, e.g. http://n8n:5678/webhook/n8n-error-group-alert, and activate it. Replace the last node with Slack, email or similar, using {{ $json.text }}."
+  }
+}

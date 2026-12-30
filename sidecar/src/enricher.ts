@@ -20,6 +20,8 @@ export interface EnricherOptions {
   captureWebhookData?: boolean;
   webhookMaxBodyBytes?: number;
   correlationPaths?: string[][];
+  /** Extra field names masked in saved webhook requests (MASK_FIELDS). */
+  maskFields?: string[];
   /** Check successful runs for empty AI answers (all workflows) and empty final results (resultWorkflows). */
   emptyResultCheck?: boolean;
   resultWorkflows?: ResultWorkflow[];
@@ -234,6 +236,7 @@ export class Enricher {
       const payload = extractWebhookPayload(full, wf, {
         maxBodyBytes: this.opts.webhookMaxBodyBytes ?? 262_144,
         correlationPaths: this.opts.correlationPaths,
+        maskFields: this.opts.maskFields,
       });
       if (!payload) {
         return 'none';

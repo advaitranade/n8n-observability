@@ -51,8 +51,11 @@ export function maskString(s: string): string {
   return out;
 }
 
-/** Deep copy with sensitive keys masked and credential-looking strings redacted. */
-export function redact(value: unknown, depth = 0): unknown {
+/**
+ * Deep copy with sensitive keys masked and credential-looking strings redacted. maskFields: extra field names
+ * (lower case, as from MASK_FIELDS) whose values are masked too.
+ */
+export function redact(value: unknown, depth = 0, maskFields: readonly string[] = []): unknown {
   if (depth > 32) {
     return '[depth limit]';
   }
@@ -60,12 +63,13 @@ export function redact(value: unknown, depth = 0): unknown {
     return maskString(value);
   }
   if (Array.isArray(value)) {
-    return value.map((v) => redact(v, depth + 1));
+    return value.map((v) => redact(v, depth + 1, maskFields));
   }
   if (isObj(value)) {
     const out: Obj = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY.test(k) && v !== null && v !== '' ? REDACTED : redact(v, depth + 1);
+      const masked = SENSITIVE_KEY.test(k) || maskFields.includes(k.toLowerCase());
+      out[k] = masked && v !== null && v !== '' ? REDACTED : redact(v, depth + 1, maskFields);
     }
     return out;
   }
@@ -73,7 +77,7 @@ export function redact(value: unknown, depth = 0): unknown {
 }
 
 /** Drops auth headers, then masks the rest like any other object. */
-export function redactHeaders(headers: unknown): unknown {
+export function redactHeaders(headers: unknown, maskFields: readonly string[] = []): unknown {
   if (!isObj(headers)) {
     return headers ?? null;
   }
@@ -85,7 +89,7 @@ export function redactHeaders(headers: unknown): unknown {
     }
     kept[k] = v;
   }
-  return redact(kept);
+  return redact(kept, 0, maskFields);
 }
 
 interface Candidate {
@@ -133,6 +137,8 @@ export interface ExtractOptions {
   maxBodyBytes: number;
   /** Parsed CORRELATION_ID_PATHS; the id is read from the raw request (secret fields are never used). */
   correlationPaths?: string[][];
+  /** Extra field names (MASK_FIELDS) whose values are masked. */
+  maskFields?: string[];
   now?: number;
 }
 
@@ -195,7 +201,8 @@ export function extractWebhookPayload(execution: unknown, workflow: unknown, opt
     isRequest ? { headers: c.json.headers, query: c.json.query, params: c.json.params, body: c.json.body } : { body: c.json },
     opts.correlationPaths ?? []
   );
-  let body = redact(isRequest ? (c.json.body ?? null) : c.json);
+  const fields = opts.maskFields ?? [];
+  let body = redact(isRequest ? (c.json.body ?? null) : c.json, 0, fields);
   let truncated = false;
   const bodyJson = JSON.stringify(body) ?? 'null';
   if (Buffer.byteLength(bodyJson) > opts.maxBodyBytes) {
@@ -212,9 +219,9 @@ export function extractWebhookPayload(execution: unknown, workflow: unknown, opt
     node_type: c.type,
     method: methodFor(c),
     webhook_url: typeof c.json.webhookUrl === 'string' ? maskString(c.json.webhookUrl) : null,
-    headers: isRequest ? redactHeaders(c.json.headers) : null,
-    query: isRequest ? redact(c.json.query ?? null) : null,
-    params: isRequest ? redact(c.json.params ?? null) : null,
+    headers: isRequest ? redactHeaders(c.json.headers, fields) : null,
+    query: isRequest ? redact(c.json.query ?? null, 0, fields) : null,
+    params: isRequest ? redact(c.json.params ?? null, 0, fields) : null,
     body,
     binary: binaryMeta(c.binary),
     truncated,
