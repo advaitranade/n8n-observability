@@ -243,7 +243,7 @@ describe('read API', () => {
 
   it('reports health', async () => {
     ({ app } = await setup());
-    expect((await app.inject('/health')).json()).toEqual({ ok: true, db: true, n8n_configured: true, enrich_pending: 0, missed_run_poll: true });
+    expect((await app.inject('/health')).json()).toEqual({ ok: true, db: true, n8n_configured: true, enrich_pending: 0, missed_run_poll: true, traces: true });
   });
 });
 

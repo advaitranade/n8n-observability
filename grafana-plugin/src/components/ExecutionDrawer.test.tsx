@@ -86,6 +86,13 @@ describe('ExecutionDrawer', () => {
     expect(screen.getByText('Error Trigger + run telemetry')).toBeInTheDocument();
   });
 
+  it('names n8n\'s trace as a source of the run', async () => {
+    render(<ExecutionDrawer row={{ ...row, has_run_event: false, has_trace_event: true }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
+    await screen.findAllByTestId('node-row');
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-sources')).toHaveTextContent('Error Trigger + n8n trace');
+  });
+
   it('shows the correlation id and lets it be clicked to see every run with it', async () => {
     const onShow = jest.fn();
     render(<ExecutionDrawer row={row} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} onShowCorrelation={onShow} />);

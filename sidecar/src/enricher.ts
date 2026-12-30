@@ -139,6 +139,17 @@ export class Enricher {
   }
 
   /** True when the run's execution data was never read (its waiting time is not known yet). */
+  /**
+   * True for a failed run whose error the Global Error Workflow did not report: with no message at all, or seen
+   * only in n8n's trace, which has the message but not n8n's description and code (both part of the group).
+   */
+  needsErrorDetails(row: Pick<ExecutionRow, 'status' | 'has_error_event' | 'has_trace_event' | 'error_message' | 'error_description' | 'error_code'>): boolean {
+    if ((row.status !== 'error' && row.status !== 'crashed') || row.has_error_event) {
+      return false;
+    }
+    return !row.error_message || (row.has_trace_event && row.error_description === null && row.error_code === null);
+  }
+
   needsDataRead(row: Pick<ExecutionRow, 'data_read_at' | 'status'>): boolean {
     return this.opts.waitTimeCheck !== false && row.data_read_at === null && !['running', 'waiting', 'unknown'].includes(row.status);
   }
@@ -166,7 +177,7 @@ export class Enricher {
       const row = known ?? (await this.store.getByExecutionId(executionId));
       const needWebhook = Boolean(this.opts.captureWebhookData) && !(await this.store.hasPayload(executionId));
       const needEmpty = row !== null && this.needsEmptyCheck(row);
-      const needError = row !== null && (row.status === 'error' || row.status === 'crashed') && !row.has_error_event && !row.error_message;
+      const needError = row !== null && this.needsErrorDetails(row);
       const needName = row !== null && !row.workflow_name;
       const needTokens = row !== null && this.needsTokenCheck(row);
       const needData = row !== null && this.needsDataRead(row);

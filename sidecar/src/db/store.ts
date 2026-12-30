@@ -2,7 +2,7 @@ import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths 
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import { maskText } from '../privacy.js';
-import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, WebhookPayload } from '../types.js';
+import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
 
@@ -89,6 +89,10 @@ export interface Store {
   savePayload(p: WebhookPayload): Promise<void>;
   getPayload(executionId: string): Promise<WebhookPayload | null>;
   hasPayload(executionId: string): Promise<boolean>;
+  /** Saves node runs from n8n's OpenTelemetry trace; a span sent twice is saved once. */
+  saveTraceNodes(nodes: TraceNode[]): Promise<void>;
+  /** Node runs of an execution from its trace, in the order they started. */
+  traceNodes(executionId: string): Promise<TraceNode[]>;
 }
 
 const COLUMNS = [
@@ -119,6 +123,8 @@ const COLUMNS = [
   'metadata_json',
   'has_error_event',
   'has_run_event',
+  'has_trace_event',
+  'trace_json',
   'started_at',
   'finished_at',
   'ts',
@@ -159,6 +165,8 @@ function ddl(dialect: Dialect): string[] {
       metadata_json TEXT,
       has_error_event INTEGER NOT NULL DEFAULT 0,
       has_run_event INTEGER NOT NULL DEFAULT 0,
+      has_trace_event INTEGER NOT NULL DEFAULT 0,
+      trace_json TEXT,
       started_at BIGINT,
       finished_at BIGINT,
       ts BIGINT NOT NULL,
@@ -190,6 +198,30 @@ function ddl(dialect: Dialect): string[] {
       captured_at BIGINT NOT NULL
     )`,
     'CREATE INDEX IF NOT EXISTS ix_webhook_payloads_ts ON webhook_payloads (ts)',
+    // Node runs from n8n's OpenTelemetry trace (node.execute spans), kept as long as their run.
+    `CREATE TABLE IF NOT EXISTS trace_nodes (
+      execution_id TEXT NOT NULL,
+      span_id TEXT NOT NULL,
+      trace_id TEXT,
+      node_name TEXT NOT NULL,
+      node_type TEXT,
+      parent_node TEXT,
+      status TEXT NOT NULL,
+      items_in BIGINT,
+      items_out BIGINT,
+      operation TEXT,
+      provider TEXT,
+      model TEXT,
+      input_tokens BIGINT,
+      output_tokens BIGINT,
+      usage_reported INTEGER,
+      error_type TEXT,
+      error_message TEXT,
+      termination_reason TEXT,
+      started_at BIGINT,
+      duration_ms BIGINT,
+      PRIMARY KEY (execution_id, span_id)
+    )`,
     // Small key/value table for schema facts such as the rules version of the stored error signatures.
     'CREATE TABLE IF NOT EXISTS sidecar_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
     // Daily totals per workflow, kept after the detailed rows of a day are pruned. day = UTC day number (ts / 86400000).
@@ -260,6 +292,8 @@ const tagMerge = (col: 'outcome_tag' | 'outcome_tag_source') => `CASE
     WHEN executions.outcome_tag_source = 'workflow' THEN executions.${col}
     WHEN executions.outcome_tag = '${EMPTY_RESULT_TAG}' THEN executions.${col}
     ELSE excluded.${col} END`;
+// A token count read from the trace never replaces one the workflow sent.
+const TRACE_KEEPS_SENT = "(excluded.token_count_source = 'trace' AND executions.token_count_source = 'workflow')";
 const UPSERT_SET = `
   workflow_id = COALESCE(excluded.workflow_id, executions.workflow_id),
   workflow_name = COALESCE(excluded.workflow_name, executions.workflow_name),
@@ -273,11 +307,12 @@ const UPSERT_SET = `
   error_stack = COALESCE(excluded.error_stack, executions.error_stack),
   error_signature = COALESCE(excluded.error_signature, executions.error_signature),
   duration_ms = COALESCE(excluded.duration_ms, executions.duration_ms),
-  token_count = COALESCE(excluded.token_count, executions.token_count),
+  token_count = CASE WHEN ${TRACE_KEEPS_SENT} THEN executions.token_count ELSE COALESCE(excluded.token_count, executions.token_count) END,
   token_count_estimated = CASE
+    WHEN ${TRACE_KEEPS_SENT} THEN executions.token_count_estimated
     WHEN excluded.token_count IS NOT NULL AND (executions.token_count IS NULL OR excluded.token_count <> executions.token_count) THEN excluded.token_count_estimated
     ELSE COALESCE(excluded.token_count_estimated, executions.token_count_estimated) END,
-  token_count_source = CASE WHEN excluded.token_count IS NOT NULL THEN 'workflow' ELSE executions.token_count_source END,
+  token_count_source = CASE WHEN ${TRACE_KEEPS_SENT} OR excluded.token_count IS NULL THEN executions.token_count_source ELSE excluded.token_count_source END,
   wait_ms = COALESCE(excluded.wait_ms, executions.wait_ms),
   data_read_at = COALESCE(excluded.data_read_at, executions.data_read_at),
   mode = COALESCE(excluded.mode, executions.mode),
@@ -289,6 +324,8 @@ const UPSERT_SET = `
   metadata_json = COALESCE(excluded.metadata_json, executions.metadata_json),
   has_error_event = CASE WHEN excluded.has_error_event = 1 OR executions.has_error_event = 1 THEN 1 ELSE 0 END,
   has_run_event = CASE WHEN excluded.has_run_event = 1 OR executions.has_run_event = 1 THEN 1 ELSE 0 END,
+  has_trace_event = CASE WHEN excluded.has_trace_event = 1 OR executions.has_trace_event = 1 THEN 1 ELSE 0 END,
+  trace_json = COALESCE(excluded.trace_json, executions.trace_json),
   started_at = COALESCE(executions.started_at, excluded.started_at),
   finished_at = COALESCE(excluded.finished_at, executions.finished_at),
   ts = CASE WHEN excluded.ts < executions.ts THEN excluded.ts ELSE executions.ts END,
@@ -359,6 +396,43 @@ const TOKENS_ESTIMATED = 'COALESCE(MAX(CASE WHEN token_count IS NOT NULL AND tok
 /** Runs with an empty result: tagged empty_result (by the workflow or the sidecar), or successful with empty steps found. */
 const EMPTY_RESULT_COND = `(outcome_tag = '${EMPTY_RESULT_TAG}' OR (status = 'success' AND empty_result_json IS NOT NULL AND empty_result_json <> '[]'))`;
 
+function parseTrace(v: unknown): TraceSummary | null {
+  if (typeof v !== 'string' || !v) {
+    return null;
+  }
+  try {
+    const t = JSON.parse(v) as unknown;
+    return typeof t === 'object' && t !== null && !Array.isArray(t) ? (t as TraceSummary) : null;
+  } catch {
+    return null;
+  }
+}
+
+function toTraceNode(r: Record<string, unknown>): TraceNode {
+  return {
+    execution_id: String(r.execution_id),
+    span_id: String(r.span_id),
+    trace_id: (r.trace_id as string) ?? '',
+    node_name: String(r.node_name),
+    node_type: (r.node_type as string) ?? null,
+    parent_node: (r.parent_node as string) ?? null,
+    status: r.status as TraceNode['status'],
+    items_in: n(r.items_in),
+    items_out: n(r.items_out),
+    operation: (r.operation as string) ?? null,
+    provider: (r.provider as string) ?? null,
+    model: (r.model as string) ?? null,
+    input_tokens: n(r.input_tokens),
+    output_tokens: n(r.output_tokens),
+    usage_reported: r.usage_reported === null || r.usage_reported === undefined ? null : Number(r.usage_reported) === 1,
+    error_type: (r.error_type as string) ?? null,
+    error_message: (r.error_message as string) ?? null,
+    termination_reason: (r.termination_reason as string) ?? null,
+    started_at: n(r.started_at),
+    duration_ms: n(r.duration_ms),
+  };
+}
+
 function toRow(r: Record<string, unknown>): ExecutionRow {
   return {
     id: Number(r.id),
@@ -390,6 +464,8 @@ function toRow(r: Record<string, unknown>): ExecutionRow {
     metadata: parseMetadata(r.metadata_json),
     has_error_event: Number(r.has_error_event) === 1,
     has_run_event: Number(r.has_run_event) === 1,
+    has_trace_event: Number(r.has_trace_event) === 1,
+    trace: parseTrace(r.trace_json),
     started_at: n(r.started_at),
     finished_at: n(r.finished_at),
     ts: Number(r.ts),
@@ -512,6 +588,8 @@ export class SqlStore implements Store {
     await this.ensureColumn('executions', 'wait_ms', 'BIGINT');
     await this.ensureColumn('executions', 'data_read_at', 'BIGINT');
     await this.ensureColumn('executions', 'review_state', 'TEXT');
+    await this.ensureColumn('executions', 'has_trace_event', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('executions', 'trace_json', 'TEXT');
     // counts stored before the sidecar counted tokens itself were all sent by a workflow
     await this.db.query("UPDATE executions SET token_count_source = 'workflow' WHERE token_count IS NOT NULL AND token_count_source IS NULL");
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_executions_correlation ON executions (correlation_id, ts)');
@@ -736,7 +814,7 @@ export class SqlStore implements Store {
       duration_ms: ev.duration_ms,
       token_count: ev.token_count,
       token_count_estimated: ev.token_count === null || ev.token_count_estimated === null ? null : ev.token_count_estimated ? 1 : 0,
-      token_count_source: ev.token_count === null ? null : 'workflow',
+      token_count_source: ev.token_count === null ? null : ev.source === 'trace' ? 'trace' : 'workflow',
       wait_ms: null,
       data_read_at: null,
       mode: ev.mode,
@@ -748,6 +826,8 @@ export class SqlStore implements Store {
       metadata_json: ev.metadata_json,
       has_error_event: ev.source === 'error' ? 1 : 0,
       has_run_event: ev.source === 'run' ? 1 : 0,
+      has_trace_event: ev.source === 'trace' ? 1 : 0,
+      trace_json: ev.trace_json ?? null,
       started_at: ev.started_at,
       finished_at: ev.finished_at,
       ts: ev.ts,
@@ -1302,7 +1382,34 @@ export class SqlStore implements Store {
        RETURNING execution_id`,
       [olderThanTs]
     );
+    await this.db.query(
+      `DELETE FROM trace_nodes WHERE NOT EXISTS (SELECT 1 FROM executions e WHERE e.execution_id = trace_nodes.execution_id)
+         AND (started_at IS NULL OR started_at < ?)`,
+      [olderThanTs]
+    );
     return rows.length;
+  }
+
+  async saveTraceNodes(nodes: TraceNode[]): Promise<void> {
+    const cols = [
+      'execution_id', 'span_id', 'trace_id', 'node_name', 'node_type', 'parent_node', 'status', 'items_in', 'items_out', 'operation',
+      'provider', 'model', 'input_tokens', 'output_tokens', 'usage_reported', 'error_type', 'error_message', 'termination_reason',
+      'started_at', 'duration_ms',
+    ] as const;
+    const update = cols.filter((c) => c !== 'execution_id' && c !== 'span_id').map((c) => `${c} = excluded.${c}`).join(', ');
+    for (const node of nodes) {
+      const v = { ...node, usage_reported: node.usage_reported === null ? null : node.usage_reported ? 1 : 0 };
+      await this.db.query(
+        `INSERT INTO trace_nodes (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})
+         ON CONFLICT (execution_id, span_id) DO UPDATE SET ${update}`,
+        cols.map((c) => v[c])
+      );
+    }
+  }
+
+  async traceNodes(executionId: string): Promise<TraceNode[]> {
+    const rows = await this.db.query('SELECT * FROM trace_nodes WHERE execution_id = ? ORDER BY started_at, span_id', [executionId]);
+    return rows.map(toTraceNode);
   }
 
   /**

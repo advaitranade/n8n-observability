@@ -58,6 +58,8 @@ the Grafana or n8n URLs, also set `GRAFANA_PUBLIC_URL` (used for the sidecar's C
 
 The Error Trigger only fires for production executions (trigger, webhook, schedule), not for manual test runs in the editor.
 
+**n8n's own traces (on by default in compose).** n8n sends an OpenTelemetry trace of every production run to the sidecar (`POST /v1/traces`, over the internal Docker network, with `INGEST_TOKEN` as the `x-ingest-token` header). The run is saved as soon as its trace arrives: status, mode, start, end and duration, crashes (with what detected them), retries, the failed node and its error, and per node the items in and out, the model, and the tokens the provider reported. A run is matched by its execution id, so the trace, the error workflow, the run telemetry and the missed-run check all fill in the same row and never save it twice. Prompts, answers and the webhook request are still read from the n8n API afterwards. The error workflow and the 5-minute missed-run check stay on as backups. To turn tracing off in both n8n and the sidecar, set `TRACES_ENABLED=false` in `.env`. The compose file sets n8n's `N8N_OTEL_*` variables: production runs only, node spans on, `N8N_OTEL_TRACES_INJECT_OUTBOUND=false`, so n8n adds no trace headers to the requests it sends. It also sets `OTEL_TRACES_SAMPLER=always_on`, so a caller's sampling flag cannot drop a run.
+
 4. **Import existing history (optional).** The hooks only see executions that happen after setup. To import the executions n8n still holds:
    ```bash
    docker compose exec sidecar node dist/backfill-cli.js --days 90                    # production runs only
@@ -103,9 +105,10 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, `correlation_id`, …) are accepted. Also `error_code` (else read from n8n's error) |
+| `POST` | `/v1/traces` | n8n's OpenTelemetry traces (OTLP over HTTP, protobuf or JSON, optionally gzip). Protected by `INGEST_TOKEN` like `/ingest/*`. `404` when `TRACES_ENABLED=false` |
 | `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `error_description`, `error_code`, `outcome_tag`, `token_count`, `token_count_estimated`, `metadata_json`, `error_description`, `correlation_id`, `retry_of`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
 | `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact message item from `top_items`), `correlation_id` (exact), `empty_result=true` (only runs with an empty result), `q` (also searches correlation ids), `limit` (≤1000), `offset`, `reviewed` (`true`/`false`), `review_verdict` (`good`/`bad`) |
-| `GET` | `/api/executions/:id` | One stored record |
+| `GET` | `/api/executions/:id` | One stored record, with `trace_nodes` (node runs from n8n's trace: items in/out, model, tokens, error) |
 | `GET` | `/api/executions/:id/webhook` | The stored, redacted webhook request of an execution (404 when none was captured) |
 | `GET` | `/api/stats/daily` | Daily totals per workflow (UTC days): `runs`, `failures`, `empty_results`, `total_duration_ms`, `total_wait_ms`, averages with and without waiting, `tokens`, `tokens_estimated`, and `source` (`detail`: from the detailed rows, `daily`: saved after they were pruned). `from`, `to`, `workflow` |
 | `GET` | `/api/stats` | Counted like n8n Insights (see *Counting runs*; `all_runs=true` counts every run). Totals, `not_counted` (`manual`, `sub_workflow`), `avg_duration_ms` (with waiting) and `avg_active_duration_ms` (without), `waiting_runs`, `wait_unknown_runs`, `empty_result_count`, by status, by outcome, per workflow, error groups per signature and `failed_node` with `first_seen`, `last_seen`, `peak_per_minute`, `distinct_items` (`null` when no run has an item), `top_items` (`item`, `count`, `kind`: `correlation` or `message`), `unidentified_count` (`from`, `to`, `workflow`) |
@@ -202,9 +205,12 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `TOKEN_COUNT_CHECK` | `true` | Count each run's tokens from its execution data when the workflow sends none, and fill in stored runs on startup (`false` disables it) |
 | `EMPTY_RESULT_WORKFLOWS` | *(none)* | Workflows whose final result is checked, by name or id, each optionally `=Result node`: `Orders=Format Reply,Support Bot` |
 | `TELEMETRY_WORKFLOWS` | *(none)* | Extra telemetry or error workflows, by name or id. The two templates are recognised without it. |
+| `TRACES_ENABLED` | `true` | Accept n8n's OpenTelemetry traces on `POST /v1/traces` (`false` turns it off; in compose it also turns off n8n's tracing) |
 | `MISSED_RUN_POLL_SECONDS` | `300` | How often to import finished runs that never reported (`0` disables it) |
 | `MISSED_RUN_LOOKBACK_HOURS` | `24` | How far back the first poll after startup looks |
 | `N8N_TIMEOUT_MS` | `15000` | |
+
+`docker-compose.yml` passes every variable above to the sidecar, and `.env.example` explains each one. A variable left empty or unset keeps the default, except `CORRELATION_ID_PATHS`: unset uses the default, and empty turns it off. A test fails if the sidecar reads a variable that compose does not pass.
 
 Postgres: set `DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemetry`, then run `docker compose --profile postgres up -d`. Tables are created automatically, and the same SQL is tested against both engines.
 
@@ -232,6 +238,8 @@ Change `N8N_VERSION` / `GRAFANA_VERSION` in `.env`. The plugin uses only public 
 The sidecar logs `recalculated stored error signatures` with the counts. On Postgres, take a `pg_dump` before upgrading if you want a full backup.
 
 **Error groups with description and code (rules version 3).** On startup the sidecar adds the `error_code` column, then recalculates every stored signature with the run's error description, after the backups above (`signature_backup_v2`, and on SQLite `telemetry.db.bak-before-signatures-v3-<timestamp>`). Failures that shared a short message but had different descriptions become separate groups. Stored rows have no error code yet; codes are read for new failures.
+
+**n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
 
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 

@@ -404,7 +404,9 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 )}
               </dd>
               <dt>Sources</dt>
-              <dd>{[row.has_error_event && 'Error Trigger', row.has_run_event && 'run telemetry'].filter(Boolean).join(' + ') || '—'}</dd>
+              <dd data-testid="telemetry-sources">
+                {[row.has_error_event && 'Error Trigger', row.has_run_event && 'run telemetry', row.has_trace_event && 'n8n trace'].filter(Boolean).join(' + ') || '—'}
+              </dd>
             </dl>
             {row.metadata !== null && row.metadata !== undefined && (
               <Section label="metadata_json">

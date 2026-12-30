@@ -42,8 +42,8 @@ export interface ExecutionRow {
   token_count: number | null;
   /** true when token_count is an n8n estimate, false when reported; null/absent when not known (older sidecars). */
   token_count_estimated?: boolean | null;
-  /** workflow (sent), derived (counted by the sidecar), none (no AI usage found). Absent on older sidecars. */
-  token_count_source?: 'workflow' | 'derived' | 'none' | null;
+  /** workflow (sent), derived (counted by the sidecar), trace (n8n's trace), none (no AI usage found). Absent on older sidecars. */
+  token_count_source?: 'workflow' | 'derived' | 'trace' | 'none' | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
@@ -58,6 +58,8 @@ export interface ExecutionRow {
   metadata: unknown;
   has_error_event: boolean;
   has_run_event: boolean;
+  /** Seen in n8n's OpenTelemetry trace. Absent on older sidecars. */
+  has_trace_event?: boolean;
   started_at: number | null;
   finished_at: number | null;
   ts: number;

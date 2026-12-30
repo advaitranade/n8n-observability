@@ -34,6 +34,18 @@ services:
       EXECUTIONS_DATA_MAX_AGE: ${N8N_EXECUTIONS_MAX_AGE_HOURS:-168}
       EXECUTIONS_DATA_SAVE_ON_ERROR: all
       EXECUTIONS_DATA_SAVE_ON_SUCCESS: all
+      # n8n's own OpenTelemetry traces, sent to the sidecar over the internal network: a second source of runs
+      # next to the error workflow and the missed-run check. TRACES_ENABLED=false in .env turns it off.
+      N8N_OTEL_ENABLED: ${TRACES_ENABLED:-true}
+      N8N_OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      N8N_OTEL_EXPORTER_OTLP_ENDPOINT: http://sidecar:4000
+      N8N_OTEL_EXPORTER_OTLP_TRACING_PATH: /v1/traces
+      N8N_OTEL_EXPORTER_OTLP_HEADERS: x-ingest-token=${INGEST_TOKEN:-}
+      N8N_OTEL_TRACES_PRODUCTION_ONLY: "true" # no manual test runs
+      N8N_OTEL_TRACES_INCLUDE_NODE_SPANS: "true" # items in/out, model and tokens per node
+      N8N_OTEL_TRACES_INJECT_OUTBOUND: "false" # no traceparent headers on requests n8n sends
+      N8N_OTEL_TRACES_SAMPLE_RATE: "1"
+      OTEL_TRACES_SAMPLER: always_on # every run, also when a caller sends a not-sampled traceparent
     volumes:
       - n8n_data:/home/node/.n8n
       - ./n8n-templates:/templates:ro
@@ -47,18 +59,49 @@ services:
     image: n8n-telemetry-sidecar:local
     ports:
       - "${SIDECAR_HOST_PORT:-4000}:4000" # the browser (Grafana panel) calls the read API directly
+    # Every setting the sidecar reads (sidecar/src/config.ts), so setting it in .env works; see .env.example.
+    # An empty value means "use the sidecar's default", except CORRELATION_ID_PATHS, where empty means "off".
     environment:
+      # fixed inside the container
       PORT: "4000"
+      HOST: 0.0.0.0
       SQLITE_PATH: /data/telemetry.db
-      DATABASE_URL: ${DATABASE_URL:-}
       N8N_BASE_URL: http://n8n:5678
+      # storage and retention
+      DATABASE_URL: ${DATABASE_URL:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      DAILY_TOTALS_RETENTION_DAYS: ${DAILY_TOTALS_RETENTION_DAYS:-}
+      # n8n API
       N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}
       N8N_API_KEY: ${N8N_API_KEY:-}
-      CORS_ORIGINS: ${GRAFANA_PUBLIC_URL:-http://localhost:3000}
+      N8N_TIMEOUT_MS: ${N8N_TIMEOUT_MS:-}
+      # access
+      CORS_ORIGINS: ${CORS_ORIGINS:-${GRAFANA_PUBLIC_URL:-http://localhost:3000}}
       INGEST_TOKEN: ${INGEST_TOKEN:-}
       READ_TOKEN: ${READ_TOKEN:-}
+      # sources of runs
+      TRACES_ENABLED: ${TRACES_ENABLED:-true}
+      TELEMETRY_WORKFLOWS: ${TELEMETRY_WORKFLOWS:-}
+      MISSED_RUN_POLL_SECONDS: ${MISSED_RUN_POLL_SECONDS:-}
+      MISSED_RUN_LOOKBACK_HOURS: ${MISSED_RUN_LOOKBACK_HOURS:-}
+      ENRICH_DELAY_MS: ${ENRICH_DELAY_MS:-}
+      ENRICH_MAX_ATTEMPTS: ${ENRICH_MAX_ATTEMPTS:-}
+      # what is read from each run
+      MAX_ITEMS_PER_NODE: ${MAX_ITEMS_PER_NODE:-}
+      CAPTURE_WEBHOOK_DATA: ${CAPTURE_WEBHOOK_DATA:-}
+      WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
+      CORRELATION_ID_PATHS: ${CORRELATION_ID_PATHS-headers.x-correlation-id,body.correlation_id,body.order_id,body.id}
+      MASK_FIELDS: ${MASK_FIELDS:-}
       HIGH_TOKEN_THRESHOLD: ${HIGH_TOKEN_THRESHOLD:-4000}
-      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      TOKEN_COUNT_CHECK: ${TOKEN_COUNT_CHECK:-}
+      WAIT_TIME_CHECK: ${WAIT_TIME_CHECK:-}
+      EMPTY_RESULT_CHECK: ${EMPTY_RESULT_CHECK:-}
+      EMPTY_RESULT_WORKFLOWS: ${EMPTY_RESULT_WORKFLOWS:-}
+      # alerts for new and returning error groups
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      ALERT_DELAY_MS: ${ALERT_DELAY_MS:-}
+      ALERT_DASHBOARD_URL: ${ALERT_DASHBOARD_URL:-}
       LOG_LEVEL: ${SIDECAR_LOG_LEVEL:-info}
     volumes:
       - sidecar_data:/data

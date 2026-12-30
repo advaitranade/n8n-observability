@@ -24,7 +24,7 @@ export interface TokenCountProps {
   completion?: number | null;
   reasoning?: number | null;
   /** Who saved a run's count: shown in the tooltip. */
-  source?: 'workflow' | 'derived' | 'none' | null;
+  source?: 'workflow' | 'derived' | 'trace' | 'none' | null;
   /** Adds "tokens" after the number (default true). */
   unit?: boolean;
   /** Shown as a purple badge (node rows) instead of plain text. */
@@ -49,7 +49,14 @@ function splitLines({ prompt, completion, reasoning }: TokenCountProps): string[
 export function tokenTooltip(props: TokenCountProps): string {
   const head =
     props.estimated === true ? ESTIMATE_NOTE : props.estimated === false ? 'Reported by the model provider.' : 'Not known whether this count is an n8n estimate.';
-  const by = props.source === 'derived' ? ['Counted by the sidecar from the run data.'] : props.source === 'workflow' ? ['Sent by the workflow.'] : [];
+  const by =
+    props.source === 'derived'
+      ? ['Counted by the sidecar from the run data.']
+      : props.source === 'workflow'
+        ? ['Sent by the workflow.']
+        : props.source === 'trace'
+          ? ["Reported by the model provider, from n8n's trace."]
+          : [];
   return [head, ...by, ...splitLines(props)].join('\n');
 }
 

@@ -1,12 +1,12 @@
 export const STATUSES = ['success', 'error', 'running', 'waiting', 'canceled', 'crashed', 'unknown'] as const;
 export type ExecutionStatus = (typeof STATUSES)[number];
 
-export type EventSource = 'error' | 'run' | 'enrich';
+export type EventSource = 'error' | 'run' | 'enrich' | 'trace';
 
 /** workflow: the outcome tag was sent by the workflow; derived: the sidecar chose it (ok, error, high_tokens, empty_result). */
 export type TagSource = 'workflow' | 'derived';
 
-export type TokenCountSource = 'workflow' | 'derived' | 'none';
+export type TokenCountSource = 'workflow' | 'derived' | 'trace' | 'none';
 
 export type { EmptyFinding } from './emptyResult.js';
 import type { EmptyFinding } from './emptyResult.js';
@@ -43,6 +43,51 @@ export interface TelemetryEvent {
   finished_at: number | null;
   /** Event timestamp in epoch ms (used for time filtering). */
   ts: number;
+  /** Run facts read from n8n's OpenTelemetry trace (JSON of TraceSummary); trace events only. */
+  trace_json?: string | null;
+}
+
+/** Run facts that only n8n's OpenTelemetry trace carries. */
+export interface TraceSummary {
+  trace_id: string | null;
+  /** n8n's error class (n8n.execution.error_type), e.g. NodeApiError or WorkflowCrashedError. */
+  error_type: string | null;
+  /** What found a crash (n8n.execution.crash.detector). */
+  crash_detector: string | null;
+  /** True when n8n rebuilt the run's span after a crash (n8n.execution.reconstructed). */
+  reconstructed: boolean | null;
+  is_retry: boolean | null;
+  workflow_version_id: string | null;
+  /** main or worker (resource attribute n8n.instance.role). */
+  instance_role: string | null;
+}
+
+/** One node run as seen in n8n's OpenTelemetry trace (node.execute span). */
+export interface TraceNode {
+  execution_id: string;
+  span_id: string;
+  trace_id: string;
+  node_name: string;
+  node_type: string | null;
+  /** The node this one ran for, e.g. the AI Agent of a chat model or tool; null for main nodes. */
+  parent_node: string | null;
+  status: 'ok' | 'error' | 'unset';
+  items_in: number | null;
+  items_out: number | null;
+  /** gen_ai.operation.name: chat, invoke_agent, execute_tool… */
+  operation: string | null;
+  provider: string | null;
+  model: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  /** False when a model call reported no usage (n8n.llm.usage_reported). */
+  usage_reported: boolean | null;
+  error_type: string | null;
+  error_message: string | null;
+  /** Why n8n ended the span early (workflow_crashed, workflow_cancelled…). */
+  termination_reason: string | null;
+  started_at: number | null;
+  duration_ms: number | null;
 }
 
 /** A stored execution row as returned by the read API. */
@@ -90,6 +135,10 @@ export interface ExecutionRow {
   metadata: unknown;
   has_error_event: boolean;
   has_run_event: boolean;
+  /** Seen in n8n's OpenTelemetry trace (POST /v1/traces). */
+  has_trace_event: boolean;
+  /** What n8n's trace said about the run; null when it was not traced. */
+  trace: TraceSummary | null;
   started_at: number | null;
   finished_at: number | null;
   ts: number;

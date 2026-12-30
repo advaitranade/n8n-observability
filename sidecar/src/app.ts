@@ -9,6 +9,8 @@ import { inspectExecution } from './inspector.js';
 import { MissedRunPoller } from './missedRuns.js';
 import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.js';
 import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
+import { MAX_TRACE_BODY_BYTES, decodeTraceRequest } from './otlp.js';
+import { groupSpans, traceEvent } from './traces.js';
 import type { ExecutionRow, TelemetryEvent } from './types.js';
 import { WorkflowCatalog } from './workflows.js';
 
@@ -235,6 +237,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       health: 'GET /health',
       ingest_error: 'POST /ingest/error',
       ingest_run: 'POST /ingest/run',
+      otlp_traces: 'POST /v1/traces (n8n OpenTelemetry, protobuf or JSON)',
       executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&error_signature=&failed_node=&error_item=&correlation_id=&empty_result=true&reviewed=true&review_verdict=good|bad&q=&limit=&offset=',
       execution: 'GET /api/executions/:executionId',
       webhook_data: 'GET /api/executions/:executionId/webhook',
@@ -253,7 +256,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     } catch {
       db = false;
     }
-    return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount, missed_run_poll: missedRuns.enabled };
+    return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount, missed_run_poll: missedRuns.enabled, traces: config.tracesEnabled };
   });
 
   // ---------------------------------------------------------------- ingestion (n8n -> sidecar)
@@ -272,6 +275,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
             enricher.needsEmptyCheck(row) ||
             enricher.needsTokenCheck(row) ||
             enricher.needsDataRead(row) ||
+            enricher.needsErrorDetails(row) ||
             (config.captureWebhookData && !(await store.hasPayload(row.execution_id).catch(() => true))))
         ) {
           enricher.schedule(row.execution_id);
@@ -298,6 +302,35 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       const now = Date.now();
       reply.code(202);
       return handle(items.map((i) => normalizeRunPayload(i, { highTokenThreshold: config.highTokenThreshold }, now)));
+    });
+
+    // n8n's own OpenTelemetry traces (N8N_OTEL_*): one more source of runs, matched to the others by execution id.
+    // Its own scope, so the body is read as raw bytes (protobuf or JSON, maybe gzip) only on this route.
+    await ingest.register(async (otlp) => {
+      otlp.removeAllContentTypeParsers();
+      otlp.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: MAX_TRACE_BODY_BYTES }, (_req, body, done) => done(null, body));
+
+      otlp.post('/v1/traces', { bodyLimit: MAX_TRACE_BODY_BYTES }, async (req, reply) => {
+        if (!config.tracesEnabled) {
+          return reply.code(404).send({ error: 'traces_disabled', message: 'Trace ingestion is turned off (TRACES_ENABLED=false)' });
+        }
+        const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const { spans, json } = decodeTraceRequest(body, req.headers['content-type'], req.headers['content-encoding'] as string | undefined);
+        const batch = groupSpans(spans);
+        await store.saveTraceNodes(batch.nodes);
+        const ids = new Set([...batch.workflowSpans.keys(), ...batch.nodes.map((nd) => nd.execution_id)]);
+        const events: TelemetryEvent[] = [];
+        for (const id of ids) {
+          // Node spans can arrive in an earlier request than their run's span: work from every node saved so far.
+          events.push(
+            traceEvent(id, batch.workflowSpans.get(id) ?? [], await store.traceNodes(id), await store.getByExecutionId(id), { highTokenThreshold: config.highTokenThreshold }, batch.identity.get(id))
+          );
+        }
+        const res = await handle(events);
+        req.log.debug({ spans: spans.length, runs: res.count, ignored: batch.ignored }, 'traces received');
+        // OTLP: an empty ExportTraceServiceResponse means everything was accepted.
+        return json ? reply.code(200).send({}) : reply.code(200).type('application/x-protobuf').send(Buffer.alloc(0));
+      });
     });
   });
 
@@ -337,7 +370,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       if (!row) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return withUrl(row);
+      // Node runs from n8n's trace: items in/out, model and tokens per node.
+      return { ...withUrl(row), trace_nodes: row.has_trace_event ? await store.traceNodes(id) : [] };
     });
 
     // Redacted webhook request captured for an execution (kept after n8n prunes the execution).

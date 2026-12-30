@@ -59,6 +59,8 @@ export interface Config {
   emptyResultWorkflows: ResultWorkflow[];
   /** Extra telemetry or error workflows, by id or name (TELEMETRY_WORKFLOWS); the templates are recognised without it. */
   telemetryWorkflows: string[];
+  /** Accept n8n's OpenTelemetry traces on POST /v1/traces (TRACES_ENABLED, default on). */
+  tracesEnabled: boolean;
   /** Look for finished runs that never reported this often (MISSED_RUN_POLL_SECONDS, 0 disables). */
   missedRunPollMs: number;
   /** How far back the first poll after startup looks (MISSED_RUN_LOOKBACK_HOURS). */
@@ -96,12 +98,12 @@ function trimSlash(v: string | undefined): string | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const cors = (env.CORS_ORIGINS ?? 'http://localhost:3000').trim();
+  const cors = (env.CORS_ORIGINS || 'http://localhost:3000').trim();
   return {
     port: int(env.PORT, 4000),
-    host: env.HOST ?? '0.0.0.0',
+    host: env.HOST || '0.0.0.0',
     databaseUrl: env.DATABASE_URL || undefined,
-    sqlitePath: env.SQLITE_PATH ?? './data/telemetry.db',
+    sqlitePath: env.SQLITE_PATH || './data/telemetry.db',
     n8nBaseUrl: trimSlash(env.N8N_BASE_URL),
     n8nPublicUrl: trimSlash(env.N8N_PUBLIC_URL) ?? trimSlash(env.N8N_BASE_URL),
     n8nApiKey: env.N8N_API_KEY || undefined,
@@ -116,7 +118,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     enrichMaxAttempts: int(env.ENRICH_MAX_ATTEMPTS, 4),
     captureWebhookData: !/^(0|false|no|off)$/i.test(env.CAPTURE_WEBHOOK_DATA ?? ''),
     webhookMaxBodyBytes: int(env.WEBHOOK_MAX_BODY_BYTES, 262_144),
-    // set CORRELATION_ID_PATHS= (empty) to read no correlation id from webhook requests
+    // Empty means "off" here, unlike every other setting: CORRELATION_ID_PATHS= reads no correlation id from webhook requests.
     correlationIdPaths: parseCorrelationPaths(env.CORRELATION_ID_PATHS ?? DEFAULT_CORRELATION_ID_PATHS),
     maskFields: parseMaskFields(env.MASK_FIELDS),
     alertWebhookUrl: httpUrl(env.ALERT_WEBHOOK_URL, 'ALERT_WEBHOOK_URL'),
@@ -129,8 +131,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dailyTotalsRetentionDays: Math.max(1, int(env.DAILY_TOTALS_RETENTION_DAYS, 365)),
     emptyResultWorkflows: parseResultWorkflows(env.EMPTY_RESULT_WORKFLOWS),
     telemetryWorkflows: (env.TELEMETRY_WORKFLOWS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    tracesEnabled: !/^(0|false|no|off)$/i.test(env.TRACES_ENABLED ?? ''),
     missedRunPollMs: Math.max(0, int(env.MISSED_RUN_POLL_SECONDS, 300)) * 1000,
     missedRunLookbackMs: Math.max(1, int(env.MISSED_RUN_LOOKBACK_HOURS, 24)) * 3_600_000,
-    logLevel: env.LOG_LEVEL ?? 'info',
+    logLevel: env.LOG_LEVEL || 'info',
   };
 }
