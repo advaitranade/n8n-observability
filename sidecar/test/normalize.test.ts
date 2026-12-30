@@ -66,6 +66,18 @@ describe('normalizeErrorPayload', () => {
     expect(JSON.parse(ev.metadata_json!)).toEqual({ customer: 'acme' });
   });
 
+  it("keeps n8n's error description next to the message", () => {
+    const ev = normalizeErrorPayload({
+      execution: { id: '922', error: { message: 'The resource you are requesting could not be found', description: 'The model `gpt-5-mini` has been deprecated' } },
+      workflow: { id: 'w' },
+    });
+    expect(ev).toMatchObject({ error_message: 'The resource you are requesting could not be found', error_description: 'The model `gpt-5-mini` has been deprecated' });
+    // the group is still keyed by the message only
+    expect(ev.error_signature).toBe('The resource you are requesting could not be found');
+    // no duplicate when the description is all there is
+    expect(normalizeErrorPayload({ execution: { id: '1', error: { description: 'Only this' } }, workflow: { id: 'w' } })).toMatchObject({ error_message: 'Only this', error_description: null });
+  });
+
   it('rejects payloads without a workflow', () => {
     expect(() => normalizeErrorPayload({ execution: { id: '1' } })).toThrow(ValidationError);
     expect(() => normalizeErrorPayload('nope')).toThrow(ValidationError);

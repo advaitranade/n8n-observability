@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { findCorrelationId, parseCorrelationPaths } from '../src/correlation.js';
 import { REDACTED, extractWebhookPayload, redact, redactHeaders } from '../src/webhook.js';
 
 const opts = { maxBodyBytes: 10_000, now: 1_766_224_900_000 };
@@ -147,5 +148,48 @@ describe('redaction helpers', () => {
   it('masks known token formats inside arbitrary strings', () => {
     expect(redact('key ghp_abcdefghijklmnopqrstuvwxyz0123 and AKIAABCDEFGHIJKLMNOP')).toBe(`key ${REDACTED} and ${REDACTED}`);
     expect(redact({ list: [{ client_secret: 'c' }, { token: null }] })).toEqual({ list: [{ client_secret: REDACTED }, { token: null }] });
+  });
+});
+
+describe('correlation id from the webhook request', () => {
+  const paths = parseCorrelationPaths('headers.x-correlation-id, body.order_id, body.id');
+
+  it('parses CORRELATION_ID_PATHS and ignores paths outside the request', () => {
+    expect(parseCorrelationPaths(' headers.X-Correlation-Id ,body.order.id, data.id, body, query.ref ')).toEqual([
+      ['headers', 'X-Correlation-Id'],
+      ['body', 'order', 'id'],
+      ['query', 'ref'],
+    ]);
+    expect(parseCorrelationPaths('')).toEqual([]);
+  });
+
+  it('uses the first configured path that holds a value', () => {
+    expect(findCorrelationId({ headers: { 'X-Correlation-ID': ' c-1 ' }, body: { order_id: 'ORD-1' } }, paths)).toBe('c-1');
+    expect(findCorrelationId({ headers: {}, body: { order_id: 4417, id: 'x' } }, paths)).toBe('4417');
+    expect(findCorrelationId({ headers: {}, body: { order_id: '', id: 'evt_1' } }, paths)).toBe('evt_1');
+    expect(findCorrelationId({ body: { order: { lines: [{ sku: 'A-1' }] } } }, parseCorrelationPaths('body.order.lines.0.sku'))).toBe('A-1');
+    expect(findCorrelationId({ body: { order_id: { nested: true } } }, paths)).toBeNull();
+    expect(findCorrelationId({}, paths)).toBeNull();
+  });
+
+  it('never uses a secret field or a credential-looking value', () => {
+    const p = parseCorrelationPaths('headers.authorization, headers.x-api-key, body.customer.password, body.session_id, body.note, body.order_id');
+    const req = {
+      headers: { authorization: 'Bearer abcdefghijkl', 'x-api-key': 'k-123' },
+      body: { customer: { password: 'hunter2' }, session_id: 's-1', note: 'Bearer abcdefghijklmnop', order_id: 'ORD-5' },
+    };
+    expect(findCorrelationId(req, p)).toBe('ORD-5');
+    expect(findCorrelationId({ body: { order_id: REDACTED } }, p)).toBeNull();
+  });
+
+  it('reads the id from the raw request during extraction, with the same result as from the redacted copy', () => {
+    const correlationPaths = parseCorrelationPaths('body.customer.password, headers.x-request-ref, body.items.0.sku');
+    const raw = { ...request, headers: { ...request.headers, 'x-request-ref': 'REF-9' } };
+    const p = extractWebhookPayload(execution(raw), null, { ...opts, correlationPaths })!;
+    expect(p.correlation_id).toBe('REF-9');
+    expect(findCorrelationId({ headers: p.headers, query: p.query, params: p.params, body: p.body }, correlationPaths)).toBe('REF-9');
+    // pinned test data without request shape is read as the body
+    expect(extractWebhookPayload(execution({ order_id: 12 }), null, { ...opts, correlationPaths: parseCorrelationPaths('body.order_id') })!.correlation_id).toBe('12');
+    expect(extractWebhookPayload(execution(request), null, opts)!.correlation_id).toBeNull(); // no paths configured
   });
 });

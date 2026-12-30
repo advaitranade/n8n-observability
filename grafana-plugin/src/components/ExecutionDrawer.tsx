@@ -4,6 +4,7 @@ import type { GrafanaTheme2 } from '@grafana/data';
 import {
   Alert,
   Badge,
+  Button,
   ClipboardButton,
   Collapse,
   Drawer,
@@ -17,18 +18,40 @@ import {
 } from '@grafana/ui';
 import { SidecarError, type SidecarClient } from '../api';
 import { formatDuration, formatNumber, formatTimestamp, n8nLink, outcomeColor, replayableRequest, shortNodeType, statusColor } from '../format';
-import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, WebhookPayload } from '../types';
+import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, WebhookPayload } from '../types';
+import { ESTIMATE_NOTE, TokenCount } from './TokenCount';
+
+const isEstimate = (l: LlmInfo) => l.tokens_estimated ?? l.estimated;
 
 interface Props {
   row: ExecutionRow;
   client: SidecarClient;
   n8nPublicUrl?: string;
   onClose: () => void;
+  /** Shows every run with this correlation id in the panel. */
+  onShowCorrelation?: (correlationId: string) => void;
 }
+
+/** How a run got its correlation id. */
+const CORRELATION_SOURCE: Record<string, string> = {
+  ingest: 'sent with the event',
+  retry: 'inherited from the retried run',
+  webhook: 'read from the webhook request',
+};
+
+const TAG_SOURCE: Record<string, string> = {
+  workflow: 'sent by the workflow',
+  derived: 'set by the sidecar',
+};
+
+const EMPTY_CHECK: Record<string, string> = {
+  ai: 'AI step',
+  result: 'final result',
+};
 
 type TabId = 'nodes' | 'llm' | 'webhook' | 'telemetry';
 
-export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, onClose }) => {
+export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, onClose, onShowCorrelation }) => {
   const styles = useStyles2(getStyles);
   const [tab, setTab] = useState<TabId>('nodes');
   type Result = { id: string; data: Inspection | null; error: { message: string; status: number } | null };
@@ -63,6 +86,7 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
 
   const link = n8nLink({ ...row, n8n_url: data?.n8n_url ?? row.n8n_url }, n8nPublicUrl);
   const llmNodes = useMemo(() => (data?.nodes ?? []).filter((n) => n.llm), [data]);
+  const approx = data?.llm_summary.tokens_estimated ? '~' : '';
   const timeline = useMemo(() => {
     const nodes = data?.nodes ?? [];
     const starts = nodes.map((n) => n.start_time).filter((t): t is number => t !== null);
@@ -79,6 +103,26 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
     </div>
   );
 
+  const correlationId = row.correlation_id ?? null;
+  const correlation = correlationId ? (
+    onShowCorrelation ? (
+      <Button
+        size="sm"
+        variant="secondary"
+        fill="text"
+        icon="link"
+        className={styles.mono}
+        tooltip={`Show every run with correlation id ${correlationId}`}
+        onClick={() => onShowCorrelation(correlationId)}
+        data-testid="correlation-link"
+      >
+        {correlationId}
+      </Button>
+    ) : (
+      <span className={styles.mono}>{correlationId}</span>
+    )
+  ) : null;
+
   const subtitle = (
     <div className={styles.subtitle}>
       <span>{data?.execution.workflow_name ?? row.workflow_name ?? row.workflow_id}</span>
@@ -90,6 +134,13 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
         <>
           <span>·</span>
           <span>{data.execution.mode}</span>
+        </>
+      )}
+      {correlation && (
+        <>
+          <span>·</span>
+          <span>Correlation id</span>
+          {correlation}
         </>
       )}
       <div className={styles.actions}>
@@ -110,7 +161,7 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
   const tabs = (
     <TabsBar>
       <Tab label="Nodes" active={tab === 'nodes'} onChangeTab={() => setTab('nodes')} counter={data?.nodes.length ?? null} icon="sitemap" />
-      <Tab label="LLM" active={tab === 'llm'} onChangeTab={() => setTab('llm')} counter={llmNodes.length || null} icon="ai" />
+      <Tab label="LLM" active={tab === 'llm'} onChangeTab={() => setTab('llm')} counter={data?.llm_summary.calls || null} icon="ai" />
       <Tab label="Webhook" active={tab === 'webhook'} onChangeTab={() => setTab('webhook')} icon="link" />
       <Tab label="Telemetry" active={tab === 'telemetry'} onChangeTab={() => setTab('telemetry')} icon="database" />
     </TabsBar>
@@ -161,10 +212,18 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
           <>
             <div className={styles.llmSummary}>
               <SummaryItem label="LLM calls" value={String(data.llm_summary.calls)} />
-              <SummaryItem label="Prompt tokens" value={formatNumber(data.llm_summary.prompt_tokens)} />
-              <SummaryItem label="Completion tokens" value={formatNumber(data.llm_summary.completion_tokens)} />
-              <SummaryItem label="Total tokens" value={formatNumber(data.llm_summary.total_tokens)} />
+              <SummaryItem label="Prompt tokens" value={`${approx}${formatNumber(data.llm_summary.prompt_tokens)}`} />
+              <SummaryItem label="Response tokens" value={`${approx}${formatNumber(data.llm_summary.completion_tokens)}`} />
+              {data.llm_summary.reasoning_tokens !== null && data.llm_summary.reasoning_tokens !== undefined && (
+                <SummaryItem label="Reasoning tokens" value={formatNumber(data.llm_summary.reasoning_tokens)} />
+              )}
+              <SummaryItem label="Total tokens" value={`${approx}${formatNumber(data.llm_summary.total_tokens)}`} />
             </div>
+            {data.llm_summary.tokens_estimated && (
+              <div className={styles.muted} data-testid="llm-estimate-note">
+                ~ {ESTIMATE_NOTE}
+              </div>
+            )}
             {llmNodes.length === 0 && <div className={styles.muted}>No AI / LangChain nodes detected in this execution.</div>}
             {llmNodes.map((n) => (
               <div key={`${n.name}-${n.run_index}`} className={styles.llmCard}>
@@ -174,8 +233,15 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                   {n.llm!.model && <Badge text={n.llm!.model} color="purple" icon="ai" />}
                   {n.llm!.total_tokens !== null && (
                     <span className={styles.muted}>
-                      {formatNumber(n.llm!.prompt_tokens)} in / {formatNumber(n.llm!.completion_tokens)} out / {formatNumber(n.llm!.total_tokens)} total
-                      {n.llm!.estimated && ' (estimated)'}
+                      <TokenCount
+                        total={n.llm!.total_tokens}
+                        estimated={isEstimate(n.llm!)}
+                        prompt={n.llm!.prompt_tokens}
+                        completion={n.llm!.completion_tokens}
+                        reasoning={n.llm!.reasoning_tokens}
+                        testId="llm-call-tokens"
+                      />
+                      {n.llm!.tokens_counted_on && ` · counted on ${n.llm!.tokens_counted_on}`}
                     </span>
                   )}
                 </div>
@@ -199,21 +265,57 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
               <dt>Status</dt>
               <dd>{row.status}</dd>
               <dt>Outcome tag</dt>
-              <dd>{row.outcome_tag ?? '—'}</dd>
+              <dd data-testid="telemetry-outcome">
+                {row.outcome_tag ?? '—'}
+                {row.outcome_tag && row.outcome_tag_source && <span className={styles.muted}> ({TAG_SOURCE[row.outcome_tag_source] ?? row.outcome_tag_source})</span>}
+              </dd>
+              <dt>Empty result</dt>
+              <dd data-testid="telemetry-empty-result">
+                {row.empty_result === undefined || row.empty_result === null ? (
+                  <span className={styles.muted}>not checked</span>
+                ) : row.empty_result.length === 0 ? (
+                  'none found'
+                ) : (
+                  row.empty_result.map((f, i) => (
+                    <div key={`${f.check}:${f.node}:${i}`}>
+                      <span className={styles.mono}>{f.node}</span>: {f.reason} <span className={styles.muted}>({EMPTY_CHECK[f.check] ?? f.check})</span>
+                    </div>
+                  ))
+                )}
+              </dd>
               <dt>Failed node</dt>
               <dd>{row.failed_node ?? '—'}</dd>
               <dt>Error</dt>
               <dd>{row.error_message ?? '—'}</dd>
+              {row.error_description && (
+                <>
+                  <dt>Error details</dt>
+                  <dd data-testid="telemetry-error-description">{row.error_description}</dd>
+                </>
+              )}
               <dt>Error group</dt>
               <dd className={styles.mono}>{row.error_signature ?? '—'}</dd>
               <dt>Duration</dt>
               <dd>{formatDuration(row.duration_ms)}</dd>
               <dt>Tokens</dt>
-              <dd>{formatNumber(row.token_count)}</dd>
+              <dd>
+                <TokenCount total={row.token_count} estimated={row.token_count_estimated} source={row.token_count_source} testId="telemetry-tokens" />
+              </dd>
               <dt>Mode</dt>
               <dd>{row.mode ?? '—'}</dd>
               <dt>Retry of</dt>
               <dd>{row.retry_of ?? '—'}</dd>
+              <dt>Correlation id</dt>
+              <dd data-testid="telemetry-correlation">
+                {correlationId ? (
+                  <>
+                    <span className={styles.mono}>{correlationId}</span>
+                    {row.correlation_source && <span className={styles.muted}> ({CORRELATION_SOURCE[row.correlation_source] ?? row.correlation_source})</span>}
+                  </>
+                ) : (
+                  '—'
+                )}
+              </dd>
               <dt>Sources</dt>
               <dd>{[row.has_error_event && 'Error Trigger', row.has_run_event && 'run telemetry'].filter(Boolean).join(' + ') || '—'}</dd>
             </dl>
@@ -322,7 +424,17 @@ const NodeCard: React.FC<{ node: InspectedNode; index: number; t0: number; span:
       <span className={styles.muted}>{shortNodeType(node.type)}</span>
       {node.run_index > 0 && <span className={styles.muted}>run {node.run_index + 1}</span>}
       <Badge text={node.status} color={statusColor(node.status)} />
-      {node.llm?.total_tokens ? <Badge text={`${formatNumber(node.llm.total_tokens)} tok`} color="purple" /> : null}
+      {node.llm?.total_tokens ? (
+        <TokenCount
+          badge
+          total={node.llm.total_tokens}
+          estimated={isEstimate(node.llm)}
+          prompt={node.llm.prompt_tokens}
+          completion={node.llm.completion_tokens}
+          reasoning={node.llm.reasoning_tokens}
+          testId="node-tokens"
+        />
+      ) : null}
       <span className={styles.nodeBar} aria-hidden>
         <span className={cx(styles.nodeBarFill, node.status === 'error' && styles.nodeBarError)} style={{ left: `${left}%`, width: `${Math.min(w, 100 - left)}%` }} />
       </span>

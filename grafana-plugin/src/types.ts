@@ -28,15 +28,29 @@ export interface ExecutionRow {
   workflow_name: string | null;
   status: ExecutionStatus;
   outcome_tag: string | null;
+  /** workflow: sent by the workflow; derived: set by the sidecar. Absent on older sidecars. */
+  outcome_tag_source?: 'workflow' | 'derived' | null;
   failed_node: string | null;
   error_message: string | null;
+  /** n8n's longer explanation of the error, when it differs from the message. Absent on older sidecars. */
+  error_description?: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
   token_count: number | null;
+  /** true when token_count is an n8n estimate, false when reported; null/absent when not known (older sidecars). */
+  token_count_estimated?: boolean | null;
+  /** workflow (sent), derived (counted by the sidecar), none (no AI usage found). Absent on older sidecars. */
+  token_count_source?: 'workflow' | 'derived' | 'none' | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
+  /** Business key shared by every run for the same item (order id…). Absent on older sidecars. */
+  correlation_id?: string | null;
+  /** ingest (sent with the event), retry (inherited from the retried run) or webhook (read from the request). */
+  correlation_source?: 'ingest' | 'retry' | 'webhook' | null;
+  /** Empty steps found in the successful run ([] when none); null or absent when it was not checked. */
+  empty_result?: EmptyFinding[] | null;
   metadata: unknown;
   has_error_event: boolean;
   has_run_event: boolean;
@@ -46,6 +60,13 @@ export interface ExecutionRow {
   n8n_url: string | null;
 }
 
+export interface EmptyFinding {
+  node: string;
+  /** ai: an AI step answered nothing; result: the workflow's final result is empty. */
+  check: 'ai' | 'result';
+  reason: string;
+}
+
 export interface ExecutionList {
   total: number;
   items: ExecutionRow[];
@@ -53,8 +74,22 @@ export interface ExecutionList {
 
 export interface Stats {
   total: number;
+  /** Runs with an empty result. Absent on older sidecars. */
+  empty_result_count?: number;
   total_tokens: number;
+  /** True when any run's count in total_tokens is an n8n estimate. Absent on older sidecars. */
+  total_tokens_estimated?: boolean;
+  /** Runs with a token count; 0: no total to show. Absent on older sidecars. */
+  token_count_runs?: number;
+  /** Includes time spent waiting, as n8n Insights shows it. */
   avg_duration_ms: number | null;
+  /** Without time spent waiting (Wait nodes, forms, approvals). Absent on older sidecars. */
+  avg_active_duration_ms?: number | null;
+  /** Runs whose waiting time is not known yet (counted as not waiting). */
+  wait_unknown_runs?: number;
+  waiting_runs?: number;
+  /** Runs left out of the figures, like n8n Insights does. Absent on older sidecars. */
+  not_counted?: { manual: number; sub_workflow: number } | null;
   by_status: Array<{ status: string; count: number }>;
   by_outcome: Array<{ outcome_tag: string; count: number }>;
   workflows: Array<{
@@ -63,7 +98,9 @@ export interface Stats {
     count: number;
     error_count: number;
     avg_duration_ms: number | null;
+    avg_active_duration_ms?: number | null;
     total_tokens: number;
+    total_tokens_estimated?: boolean;
   }>;
   error_groups: ErrorGroup[];
 }
@@ -83,7 +120,14 @@ export interface LlmInfo {
   prompt_tokens: number | null;
   completion_tokens: number | null;
   total_tokens: number | null;
+  /** Reported reasoning tokens (part of completion_tokens). Absent on older sidecars. */
+  reasoning_tokens?: number | null;
+  /** True when n8n estimated the counts from the visible text. */
+  tokens_estimated?: boolean;
+  /** Older sidecars only send this; same as tokens_estimated. */
   estimated: boolean;
+  /** An AI step whose model sub-node holds the same call's tokens: that node's name. */
+  tokens_counted_on?: string | null;
 }
 
 export interface InspectedNode {
@@ -114,7 +158,16 @@ export interface Inspection {
     error: { message: string; node: string | null } | null;
   };
   nodes: InspectedNode[];
-  llm_summary: { calls: number; prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  llm_summary: {
+    calls: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    /** Absent on older sidecars. */
+    reasoning_tokens?: number | null;
+    /** True when any part of the totals is an n8n estimate. Absent on older sidecars. */
+    tokens_estimated?: boolean;
+  };
   n8n_url: string | null;
 }
 
@@ -129,6 +182,10 @@ export interface ExecutionQuery {
   failed_node?: string | null;
   /** Exact affected item, from ErrorGroup.top_items[].item. */
   error_item?: string;
+  /** Exact correlation id. */
+  correlation_id?: string;
+  /** Only runs with an empty result. */
+  empty_result?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -148,6 +205,7 @@ export interface WebhookPayload {
   body: unknown;
   binary: unknown;
   truncated: boolean;
+  correlation_id?: string | null;
   ts: number;
   captured_at: number;
 }
@@ -164,10 +222,10 @@ export interface ErrorGroup {
   first_seen?: number;
   /** Most failures of this group within one minute. */
   peak_per_minute?: number;
-  /** Distinct items named in the messages; null when none names one. */
+  /** Distinct items (correlation id of each run, else the id its message names); null when there is none. */
   distinct_items?: number | null;
-  /** Up to 5 most affected items. */
-  top_items?: Array<{ item: string; count: number }>;
+  /** Up to 5 most affected items. `kind` tells a correlation id from an id found in the message (absent on older sidecars: message). */
+  top_items?: Array<{ item: string; count: number; kind?: 'correlation' | 'message' }>;
   /** Failures whose message names no item. */
   unidentified_count?: number;
   /** Item figures are a lower bound (too many distinct messages to read them all). */

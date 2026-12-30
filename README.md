@@ -50,6 +50,7 @@ the Grafana or n8n URLs, also set `GRAFANA_PUBLIC_URL` (used for the sidecar's C
    | `execution_id` | `{{ $execution.id }}` |
    | `outcome_tag` | e.g. `ok`, `fallback_triggered`, `high_tokens` (empty: derived) |
    | `token_count` | e.g. `{{ $('OpenAI').item.json.usage.total_tokens }}` |
+   | `token_count_estimated` | `true` when that count is n8n's estimate (`tokenUsageEstimate`); empty: the sidecar works it out |
    | `metadata_json` | any object up to 64 KB, e.g. `{{ { customer: $json.customer } }}` |
    | `status`, `failed_node`, `error_message`, `duration_ms` | optional |
 
@@ -82,12 +83,15 @@ If you run your own Grafana instead of the provisioned one, import the files in 
 
   When it's unclear whether a value is an id, it is masked. So `status code 401` and `status code 503`, or `field "email"` and `field "phone"`, stay separate, while `Order 1001 timed out after 30000ms` and `Order 1002 timed out after 30000ms` share a group. Click a group to filter its executions to that cause and node.
   Each group shows whether one item keeps failing or many fail at once, for example `20 failures · 1 item` or `20 failures · 20 items · peak 20/min`. It also shows the top 5 items with their counts, and the first and last time the error was seen. Items are the identifiers the signature masks, such as order and record numbers, mixed ids like `D-412`, UUIDs, hex ids and emails. Durations, sizes, limits, positions, status codes, timestamps and URLs don't count. When no message names an item, the panel shows `—` instead of guessing. Click an item to filter the executions table to it. Items are read from the stored `error_message`, so rows recorded before this feature are covered too.
+  When runs carry a **correlation id** (see below), items are counted by it instead, and the message is only the fallback for runs without one. Correlation ids show with a link icon; clicking one lists the group's runs with that id.
+- **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
-  - an **LLM** tab with prompt, response, model and prompt/completion/total tokens extracted from AI/LangChain nodes (`tokenUsage`, `tokenUsageEstimate`, OpenAI `usage`, …)
+  - an **LLM** tab with prompt, response, model and prompt/response/reasoning/total tokens extracted from AI/LangChain nodes (`tokenUsage`, `tokenUsageEstimate`, OpenAI `usage`, …). See *Token counts* below
   - a **Webhook** tab with the incoming request that started the run (method, URL, headers, query, params, body) and a **Copy JSON** button, so the workflow can be re-tested with the same data. It is stored by the sidecar and still works after n8n has pruned the execution
-  - a **Telemetry** tab with the stored record (metadata, stack trace, sources). This tab still works after n8n has pruned the execution.
+  - a **Telemetry** tab with the stored record (metadata, stack trace, sources, correlation id and where it came from, which steps were empty, and whether the outcome tag was sent by the workflow or set by the sidecar). This tab still works after n8n has pruned the execution.
+  - the run's **correlation id** in the header; click it to list every run with that id, whatever its status or error group
   - **Open in n8n** and **Copy ID** buttons
 
 Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
@@ -96,19 +100,42 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, …) are accepted. |
-| `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `outcome_tag`, `token_count`, `metadata_json`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
-| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact item from `top_items`), `q`, `limit` (≤1000), `offset` |
+| `POST` | `/ingest/error` | Raw Error Trigger item `{execution, workflow}`, an array of them, or the `{trigger, workflow}` variant. Flat overrides (`failed_node`, `metadata_json`, `correlation_id`, …) are accepted. |
+| `POST` | `/ingest/run` | `workflow_id` or `workflow_name`, plus `execution_id` (required), `status`, `duration_ms`, `failed_node`, `error_message`, `outcome_tag`, `token_count`, `token_count_estimated`, `metadata_json`, `error_description`, `correlation_id`, `retry_of`, `started_at`, `finished_at`. Accepts arrays of up to 500. |
+| `GET` | `/api/executions` | `from`, `to` (ms or ISO), `status`, `workflow`, `outcome_tag` (comma lists), `error_signature`, `failed_node` (exact; empty value = no failed node), `error_item` (exact message item from `top_items`), `correlation_id` (exact), `empty_result=true` (only runs with an empty result), `q` (also searches correlation ids), `limit` (≤1000), `offset` |
 | `GET` | `/api/executions/:id` | One stored record |
 | `GET` | `/api/executions/:id/webhook` | The stored, redacted webhook request of an execution (404 when none was captured) |
-| `GET` | `/api/stats` | Totals, by status, by outcome, per workflow, error groups per signature and `failed_node` with `first_seen`, `last_seen`, `peak_per_minute`, `distinct_items` (`null` when no message names an item), `top_items`, `unidentified_count` (`from`, `to`, `workflow`) |
+| `GET` | `/api/stats/daily` | Daily totals per workflow (UTC days): `runs`, `failures`, `empty_results`, `total_duration_ms`, `total_wait_ms`, averages with and without waiting, `tokens`, `tokens_estimated`, and `source` (`detail`: from the detailed rows, `daily`: saved after they were pruned). `from`, `to`, `workflow` |
+| `GET` | `/api/stats` | Counted like n8n Insights (see *Counting runs*; `all_runs=true` counts every run). Totals, `not_counted` (`manual`, `sub_workflow`), `avg_duration_ms` (with waiting) and `avg_active_duration_ms` (without), `waiting_runs`, `wait_unknown_runs`, `empty_result_count`, by status, by outcome, per workflow, error groups per signature and `failed_node` with `first_seen`, `last_seen`, `peak_per_minute`, `distinct_items` (`null` when no run has an item), `top_items` (`item`, `count`, `kind`: `correlation` or `message`), `unidentified_count` (`from`, `to`, `workflow`) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
-| `GET` | `/health` | DB status, whether n8n is configured, enrichment queue length |
+| `GET` | `/health` | DB status, whether n8n is configured, enrichment queue length, whether the missed-run poll is on |
 
 **Merge rules.** Events with the same `execution_id` merge into one row. Non-null values fill gaps. An `error` status is sticky, and once an execution has failed its first outcome tag is kept.
-**Outcome derivation** (when `outcome_tag` is empty): `error` if the run failed, `high_tokens` if `token_count > HIGH_TOKEN_THRESHOLD`, otherwise `ok`.
+**Outcome derivation** (when `outcome_tag` is empty): `error` if the run failed, `high_tokens` if `token_count > HIGH_TOKEN_THRESHOLD`, `empty_result` if the sidecar found an empty result, otherwise `ok`. Each row records whether its tag was sent by the workflow (`outcome_tag_source: workflow`) or derived by the sidecar (`derived`). A derived tag can be replaced by a sent one, or by `empty_result`. A sent tag is never replaced by a derived one, except that a run that failed is tagged `error`, as before.
 **Enrichment.** Neither n8n hook knows an execution's start time or duration. About `ENRICH_DELAY_MS` after ingestion, the sidecar fetches the execution's metadata (no node data) from the n8n API and fills in duration, start/stop times and the final status, retrying while the execution is still running. The queue is resumed at startup for the last 24 hours.
 **Webhook data.** During enrichment the sidecar also fetches the execution once with `includeData=true`. If a Webhook node started the run, it stores that request in the `webhook_payloads` table, keyed by `execution_id`. Before saving, it removes auth headers (`Authorization`, `Cookie`, `X-API-Key`, `X-*-Token`, …). It also masks passwords, tokens, secrets, API keys and signatures, by key name and by value pattern (Bearer/Basic, JWTs, common API key formats, `?token=` in URLs). Bodies over `WEBHOOK_MAX_BODY_BYTES` keep only a preview, and binary uploads keep only their file metadata. Rows follow the same retention as the summary rows. A failed capture is logged and skipped, and never affects ingestion or enrichment.
+**Correlation ids.** A correlation id is the business key of a run, such as an order id, so you can tell one order failing repeatedly from many orders failing. Each run gets at most one, stored in the indexed `correlation_id` column. In order of priority:
+
+1. `correlation_id` sent with `/ingest/error` or `/ingest/run`;
+2. for an n8n retry (`retry_of`), the id of the run it retries, also when that id is only known later;
+3. the first of `CORRELATION_ID_PATHS` found in the webhook request, for example `headers.x-correlation-id,body.order_id,body.id`. Header names are case-insensitive, and paths may go deeper (`body.order.id`, `body.items.0.sku`). The id is read from the raw request, before redaction, but a field that redaction would mask (passwords, tokens, API keys, auth headers, credential-looking values) is never used. So a redelivered webhook gets the same id as the first delivery.
+
+**Empty results.** A run can succeed and still return nothing. When enrichment reads a successful run (the same single `includeData=true` fetch as the webhook capture), the sidecar checks it:
+
+- **every AI step, in every workflow**: agents, LLM chains, Q&A and summarization chains, the information extractor, and OpenAI, Anthropic, Gemini and similar model nodes. The answer field (`output`, `text`, `message.content`, …) is checked. Model sub-nodes and routers such as the text classifier are not checked, and neither are steps that failed;
+- **the final result**, only for workflows listed in `EMPTY_RESULT_WORKFLOWS`. This is the node you name, or else the last node on the path the run took from its trigger. Telemetry nodes are ignored: HTTP requests to `/ingest/*`, and calls to the Log Run Telemetry sub-workflow or to a workflow in `TELEMETRY_WORKFLOWS`. A step that output no items ends the path, so it becomes the result. A named result node that did not run counts as empty.
+
+Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only those. `0` and `false` are values, and an item with a binary file is not empty. An empty run gets the tag `empty_result` unless the workflow sent its own tag. Either way, the empty steps are saved on the row (`empty_result`: node, `ai` or `result`, and the reason), and the run counts in `empty_result_count`.
+
+**Counting runs.** Stats count runs the way n8n Insights does: production runs only. Manual (test) runs from the editor and sub-workflow runs (n8n mode `integrated`) are left out of every figure, and `/api/stats` says how many in `not_counted`. A run whose mode is not known yet (before the sidecar has read it from n8n) is counted. A failure reported by the Global Error Workflow is the failed run's own row, counted once under the workflow that failed. The error workflow's own run (mode `error`) counts under the error workflow. The executions table still lists every run. One difference from Insights: the missed-run poll does not import runs of an error-only workflow, so those runs are counted only when they report.
+
+**Waiting time.** The sidecar reads each finished run's data once and saves the time it spent waiting (`wait_ms`): Wait nodes, Form nodes and "send and wait" approvals. A short Wait sleeps inside the node, so the node's run time is counted. A long one parks the run, and the gap until it resumed is counted. `avg_duration_ms` includes waiting, as Insights' run time average does; `avg_active_duration_ms` leaves it out. Runs whose data was not read yet count as not waiting (`wait_unknown_runs`).
+
+**Daily totals.** Before the hourly pruning deletes the detailed rows of a day (it deletes whole UTC days), it saves that day's totals per workflow, counted the same way. Daily totals are kept `DAILY_TOTALS_RETENTION_DAYS` (365) days. `/api/stats/daily` returns them, and computes the days that still have detailed rows from those rows.
+
+**Token counts.** When a model provider returns no usage, n8n estimates the tokens from the visible text. It marks this with `tokenUsageEstimate` instead of `tokenUsage` on the model node, `tracing["n8n.llm.usage_reported"] = false` in its metadata, and `tracing["llm.tokens.estimated"] = true` on the AI step. The inspector uses the reported usage when it is there, otherwise the estimate, and sets `tokens_estimated: true` on that call. It also returns `reasoning_tokens` when the provider reports them (they are part of the response count). An AI step and its model sub-node both report the same call, so totals count the model node and set `tokens_counted_on` on the step. `llm_summary.tokens_estimated` is true when any part of the total is an estimate. When the workflow sends no `token_count`, the sidecar saves the run's total itself whenever it reads the execution data: the drawer's *Total tokens*, each LLM call counted once (`token_count_source: derived`). Runs with no AI step or no usage data keep it empty (`none`). A count the workflow sends (`workflow`) is never overwritten, and replaces one the sidecar counted. `token_count_estimated` says whether the count is an estimate: the sidecar's own total knows; for a sent count it is worked out from the run's data (all calls estimated, none, or matching the total or one call), else `null`. `/api/stats` returns `total_tokens_estimated` (overall and per workflow) and `token_count_runs`. Set `TOKEN_COUNT_CHECK=false` to stop the sidecar counting (it then reads execution data only for the other checks). The panel shows estimates as `~11 tokens` and reported counts as `11 tokens` (the Tokens column shows just the number), with the prompt / response / reasoning split on hover, and `—` in the Tokens tile while no run has a count.
+
+**Runs that never reported.** Every `MISSED_RUN_POLL_SECONDS` (5 minutes), the sidecar lists recent executions from the n8n API and imports the finished production runs it has no row for. That covers a workflow without the telemetry call, a branch that skipped it, or a crash. Imported runs are checked like any other: failed ones get their error from the execution data, successful ones get the empty result check. Each poll reads back to the previous poll (with overlap), and the first one after startup reads back `MISSED_RUN_LOOKBACK_HOURS`. Runs still in progress are looked at again until they finish. Manual (editor) runs, the telemetry sub-workflow and the error workflow are skipped. Stored ids are never imported twice, and a run that reports while a poll is running keeps its reported data.
 
 ### Configuration (sidecar env)
 
@@ -128,6 +155,15 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 | `ENRICH_DELAY_MS` / `ENRICH_MAX_ATTEMPTS` | `20000` / `4` | `0` disables enrichment |
 | `CAPTURE_WEBHOOK_DATA` | `true` | Store the redacted webhook request of each recorded run (`false` disables it and the extra API call) |
 | `WEBHOOK_MAX_BODY_BYTES` | `262144` | Larger bodies keep only a 2 KB preview |
+| `CORRELATION_ID_PATHS` | `headers.x-correlation-id,body.correlation_id,body.order_id,body.id` | Where to read a run's correlation id in its webhook request, first match wins. Paths start with `headers`, `query`, `params` or `body`. Empty disables it. |
+| `EMPTY_RESULT_CHECK` | `true` | Check successful runs for empty AI answers and empty final results (`false` disables it) |
+| `WAIT_TIME_CHECK` | `true` | Read each finished run's data once for the time it spent waiting, also for stored runs on startup (`false` disables it) |
+| `DAILY_TOTALS_RETENTION_DAYS` | `365` | Keep daily totals per workflow this long; they are saved when `RETENTION_DAYS` pruning deletes a day's detailed rows |
+| `TOKEN_COUNT_CHECK` | `true` | Count each run's tokens from its execution data when the workflow sends none, and fill in stored runs on startup (`false` disables it) |
+| `EMPTY_RESULT_WORKFLOWS` | *(none)* | Workflows whose final result is checked, by name or id, each optionally `=Result node`: `Orders=Format Reply,Support Bot` |
+| `TELEMETRY_WORKFLOWS` | *(none)* | Extra telemetry or error workflows, by name or id. The two templates are recognised without it. |
+| `MISSED_RUN_POLL_SECONDS` | `300` | How often to import finished runs that never reported (`0` disables it) |
+| `MISSED_RUN_LOOKBACK_HOURS` | `24` | How far back the first poll after startup looks |
 | `N8N_TIMEOUT_MS` | `15000` | |
 
 Postgres: set `DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemetry`, then run `docker compose --profile postgres up -d`. Tables are created automatically, and the same SQL is tested against both engines.
@@ -153,6 +189,14 @@ Change `N8N_VERSION` / `GRAFANA_VERSION` in `.env`. The plugin uses only public 
 - on SQLite, a full copy of the database next to it: `telemetry.db.bak-before-signatures-v<new>-<timestamp>`.
 
 The sidecar logs `recalculated stored error signatures` with the counts. On Postgres, take a `pg_dump` before upgrading if you want a full backup.
+
+**Correlation ids.** On startup the sidecar adds the `correlation_id` and `correlation_source` columns to an older database (existing rows are kept). It then fills them in from the stored webhook requests and lets retries inherit them, and logs `filled in correlation ids` with the counts. It does this again when `CORRELATION_ID_PATHS` changes. Only ids read from requests or inherited are recalculated; ids sent on ingest are never touched.
+
+**Token counts.** On startup the sidecar adds the `token_count_estimated` and `token_count_source` columns; counts already stored are marked as sent by a workflow. A few seconds after startup it reads, newest first, the stored runs it has not counted yet (up to 5000) from n8n and fills in their token counts. Only the token columns change: outcome tags and empty-result findings are left alone. Runs n8n no longer has stay empty and are not asked for again. It logs `filled in token counts and waiting times` with the numbers.
+
+**Waiting time and daily totals.** On startup the sidecar adds the `wait_ms` and `data_read_at` columns and the `daily_workflow_totals` table. Stored runs are read once more from n8n for their waiting time (same startup job as the token counts). From now on, pruning deletes whole UTC days and saves their totals first; days pruned before this release have no daily totals.
+
+**Outcome tag sources and empty results.** On startup the sidecar adds the `outcome_tag_source` and `empty_result_json` columns. Once, it marks the tags it sets itself on existing rows (`ok`, `error`, `high_tokens`) as derived and every other tag as sent by a workflow. Existing rows are not re-read for empty results; new runs, and runs found by the missed-run poll, are checked.
 
 > **Image note.** The compose file uses `grafana/grafana`, which *is* the stock OSS edition. The legacy `grafana/grafana-oss`
 > repository stops at 13.0.2, below the plugin's `grafanaDependency` (`>=13.2.0`, from the current create-plugin scaffold).

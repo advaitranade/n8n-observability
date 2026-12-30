@@ -202,8 +202,8 @@ describe('read API', () => {
         workflow_count: 2,
         distinct_items: 2,
         top_items: [
-          { item: '17', count: 1 },
-          { item: '99', count: 1 },
+          { item: '17', count: 1, kind: 'message' },
+          { item: '99', count: 1, kind: 'message' },
         ],
         peak_per_minute: 2,
         unidentified_count: 0,
@@ -243,7 +243,7 @@ describe('read API', () => {
 
   it('reports health', async () => {
     ({ app } = await setup());
-    expect((await app.inject('/health')).json()).toEqual({ ok: true, db: true, n8n_configured: true, enrich_pending: 0 });
+    expect((await app.inject('/health')).json()).toEqual({ ok: true, db: true, n8n_configured: true, enrich_pending: 0, missed_run_poll: true });
   });
 });
 
@@ -361,13 +361,13 @@ describe('execution enrichment from the n8n API', () => {
     await waitFor(async () => (await store.getByExecutionId('1042'))?.duration_ms === 2500);
   });
 
-  it('does nothing when the API key is not configured, or when the record has timing and capture is off', async () => {
+  it('does nothing when the API key is not configured, or when the record has timing and capture and checks are off', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}'));
     ({ app } = await setup({ enrichDelayMs: 5, n8nApiKey: undefined }, fetchMock));
     await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'w', execution_id: '8' } });
     await app.close();
 
-    ({ app } = await setup({ enrichDelayMs: 5, captureWebhookData: false }, fetchMock));
+    ({ app } = await setup({ enrichDelayMs: 5, captureWebhookData: false, emptyResultCheck: false, tokenCountCheck: false, waitTimeCheck: false }, fetchMock));
     await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'w', execution_id: '9', duration_ms: 5, started_at: Date.now() - 5 } });
     await new Promise((r) => setTimeout(r, 50));
     expect(fetchMock).not.toHaveBeenCalled();
@@ -452,12 +452,68 @@ describe('webhook data capture', () => {
     expect((await app.inject('/api/executions/77')).json()).toMatchObject({ status: 'success', duration_ms: 2000 });
   });
 
-  it('does not fetch full execution data when capture is disabled', async () => {
+  it('does not fetch full execution data when capture and the empty result check are disabled', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (u) => json(String(u).includes('includeData=true') ? full : meta));
-    ({ app } = await setup({ enrichDelayMs: 5, captureWebhookData: false }, fetchMock));
+    ({ app } = await setup({ enrichDelayMs: 5, captureWebhookData: false, emptyResultCheck: false, tokenCountCheck: false, waitTimeCheck: false }, fetchMock));
     await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'w', execution_id: '77' } });
     await waitFor(async () => (await app!.inject('/api/executions/77')).json().duration_ms === 2000);
     await new Promise((r) => setTimeout(r, 30));
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes('includeData=true'))).toBe(false);
+  });
+});
+
+describe('correlation ids', () => {
+  const waitFor = async (fn: () => Promise<boolean>, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (await fn()) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error('timed out');
+  };
+
+  it('accepts correlation_id on /ingest/error and /ingest/run and filters executions by it', async () => {
+    ({ app } = await setup());
+    await app.inject({ method: 'POST', url: '/ingest/error', payload: { ...errorItem('c1', 'Payment gateway timeout'), correlation_id: 'ORD-1' } });
+    await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'wf1', execution_id: 'c2', status: 'error', error_message: 'Payment gateway timeout', correlation_id: 'ORD-1' } });
+    await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'wf1', execution_id: 'c3', correlation_id: 'ORD-2' } });
+
+    const res = await app.inject('/api/executions?correlation_id=ORD-1');
+    expect(res.json().items.map((r: { execution_id: string }) => r.execution_id).sort()).toEqual(['c1', 'c2']);
+    expect(res.json().items[0]).toMatchObject({ correlation_id: 'ORD-1', correlation_source: 'ingest' });
+    // the search box also finds it
+    expect((await app.inject('/api/executions?q=ord-2')).json().items.map((r: { execution_id: string }) => r.execution_id)).toEqual(['c3']);
+    expect((await app.inject(`/api/executions?correlation_id=${'x'.repeat(201)}`)).statusCode).toBe(400);
+  });
+
+  it('reads the id from captured webhook requests, so a redelivered webhook counts as one item', async () => {
+    const meta = (id: string) => ({ id, workflowId: 'w', status: 'error', mode: 'webhook', startedAt: '2025-12-20T10:00:00Z', stoppedAt: '2025-12-20T10:00:02Z' });
+    const full = (id: string) => ({
+      ...meta(id),
+      data: {
+        resultData: {
+          runData: {
+            Webhook: [{ startTime: 1, data: { main: [[{ json: { headers: { 'x-api-key': 'k-1' }, params: {}, query: {}, body: { token: 't-secret', order_id: 'ORD-77' } } }]] } }],
+          },
+        },
+      },
+      workflowData: { nodes: [{ name: 'Webhook', type: 'n8n-nodes-base.webhook', parameters: { httpMethod: 'POST' } }] },
+    });
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    const fetchMock = vi.fn<typeof fetch>(async (u) => {
+      const id = /executions\/(\w+)/.exec(String(u))![1]!;
+      return json(String(u).includes('includeData=true') ? full(id) : meta(id));
+    });
+    ({ app } = await setup({ enrichDelayMs: 5, correlationIdPaths: [['headers', 'x-api-key'], ['body', 'token'], ['body', 'order_id']] }, fetchMock));
+    for (const id of ['81', '82']) {
+      await app.inject({ method: 'POST', url: '/ingest/error', payload: { execution: { id, error: { message: 'Payment gateway timeout' } }, workflow: { id: 'w', name: 'W' } } });
+    }
+    await waitFor(async () => (await app!.inject('/api/executions?correlation_id=ORD-77')).json().total === 2);
+    expect((await app.inject('/api/executions/81')).json()).toMatchObject({ correlation_id: 'ORD-77', correlation_source: 'webhook' });
+    expect((await app.inject('/api/executions/81/webhook')).json()).toMatchObject({ correlation_id: 'ORD-77', body: { token: '[REDACTED]' } });
+    const [group] = (await app.inject('/api/stats')).json().error_groups;
+    expect(group).toMatchObject({ count: 2, distinct_items: 1, top_items: [{ item: 'ORD-77', count: 2, kind: 'correlation' }] });
   });
 });

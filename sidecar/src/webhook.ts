@@ -1,3 +1,4 @@
+import { findCorrelationId } from './correlation.js';
 import type { WebhookPayload } from './types.js';
 
 type Obj = Record<string, unknown>;
@@ -9,7 +10,7 @@ export const REDACTED = '[REDACTED]';
 const WEBHOOK_NODE_TYPES = new Set(['n8n-nodes-base.webhook']);
 
 /** Headers that carry credentials: removed entirely. */
-const AUTH_HEADERS = new Set([
+export const AUTH_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
   'cookie',
@@ -25,10 +26,10 @@ const AUTH_HEADERS = new Set([
   'x-xsrf-token',
   'x-amz-security-token',
 ]);
-const AUTH_HEADER_PATTERN = /^x-[\w-]*(auth|token|api-?key|secret|password)/i;
+export const AUTH_HEADER_PATTERN = /^x-[\w-]*(auth|token|api-?key|secret|password)/i;
 
 /** Keys (in query, params, body and remaining headers) whose values are masked. */
-const SENSITIVE_KEY =
+export const SENSITIVE_KEY =
   /passw|passphrase|^pwd$|secret|token|api[-_]?key|apikey|access[-_]?key|private[-_]?key|credential|cookie|session[-_]?id|signature|^otp$|cvv|cvc|card[-_]?number|^pin$|^auth$|authorization|authentication/i;
 
 /** Credential-looking values, masked wherever they appear in a string. */
@@ -42,7 +43,7 @@ const SENSITIVE_VALUES: [RegExp, string][] = [
   [/([?&](?:token|access_token|api_key|apikey|key|secret|password|signature|sig)=)[^&#\s]+/gi, `$1${REDACTED}`],
 ];
 
-function maskString(s: string): string {
+export function maskString(s: string): string {
   let out = s;
   for (const [re, rep] of SENSITIVE_VALUES) {
     out = out.replace(re, rep);
@@ -130,6 +131,8 @@ function binaryMeta(binary: unknown): unknown {
 export interface ExtractOptions {
   /** Max size of the stored body JSON; larger bodies keep only a preview. */
   maxBodyBytes: number;
+  /** Parsed CORRELATION_ID_PATHS; the id is read from the raw request (secret fields are never used). */
+  correlationPaths?: string[][];
   now?: number;
 }
 
@@ -188,6 +191,10 @@ export function extractWebhookPayload(execution: unknown, workflow: unknown, opt
 
   // A real request has {headers, params, query, body}; pinned test data may be any object, kept whole as the body.
   const isRequest = looksLikeHttpRequest(c.json);
+  const correlation_id = findCorrelationId(
+    isRequest ? { headers: c.json.headers, query: c.json.query, params: c.json.params, body: c.json.body } : { body: c.json },
+    opts.correlationPaths ?? []
+  );
   let body = redact(isRequest ? (c.json.body ?? null) : c.json);
   let truncated = false;
   const bodyJson = JSON.stringify(body) ?? 'null';
@@ -211,6 +218,7 @@ export function extractWebhookPayload(execution: unknown, workflow: unknown, opt
     body,
     binary: binaryMeta(c.binary),
     truncated,
+    correlation_id,
     ts: Number.isFinite(started) ? started : now,
     captured_at: now,
   };

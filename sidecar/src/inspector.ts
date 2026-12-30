@@ -22,7 +22,28 @@ export interface LlmInfo {
   prompt_tokens: number | null;
   completion_tokens: number | null;
   total_tokens: number | null;
+  /** Reasoning tokens when the provider reports them (already part of completion_tokens). */
+  reasoning_tokens: number | null;
+  /** True when n8n estimated the counts from the visible text because the provider reported no usage. */
+  tokens_estimated: boolean;
+  /** @deprecated same as tokens_estimated */
   estimated: boolean;
+  /**
+   * Set on an AI step (agent, chain) whose model sub-node reports the same call's tokens: names that node.
+   * The step's own count is then left out of llm_summary so the call isn't counted twice.
+   */
+  tokens_counted_on: string | null;
+}
+
+export interface LlmSummary {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  /** Sum of the reported reasoning tokens; null when no call reported any. */
+  reasoning_tokens: number | null;
+  /** True when any part of the totals is an n8n estimate. */
+  tokens_estimated: boolean;
 }
 
 export interface InspectedNode {
@@ -53,7 +74,7 @@ export interface Inspection {
     error: { message: string; node: string | null } | null;
   };
   nodes: InspectedNode[];
-  llm_summary: { calls: number; prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  llm_summary: LlmSummary;
   n8n_url: string | null;
 }
 
@@ -159,28 +180,76 @@ interface Tokens {
   prompt: number | null;
   completion: number | null;
   total: number | null;
+  reasoning: number | null;
   estimated: boolean;
 }
 
-function findTokens(root: unknown): Tokens | null {
-  return deepFind<Tokens>(root, (k, v) => {
-    if (!isObj(v)) {
-      return null;
-    }
-    if (k === 'tokenUsage' || k === 'tokenUsageEstimate' || k === 'usage' || k === 'usage_metadata') {
-      const prompt = num(v.promptTokens ?? v.prompt_tokens ?? v.input_tokens ?? v.inputTokens);
-      const completion = num(v.completionTokens ?? v.completion_tokens ?? v.output_tokens ?? v.outputTokens);
-      let total = num(v.totalTokens ?? v.total_tokens);
-      if (total === null && (prompt !== null || completion !== null)) {
-        total = (prompt ?? 0) + (completion ?? 0);
+/** Usage objects with counts the provider reported, and n8n's own estimate (used when the provider reports none). */
+const REPORTED_USAGE_KEYS = ['tokenUsage', 'usage', 'usage_metadata'];
+const ESTIMATED_USAGE_KEYS = ['tokenUsageEstimate'];
+
+function reasoningOf(v: Obj): number | null {
+  const details = [v.completion_tokens_details, v.output_tokens_details, v.completionTokensDetails, v.outputTokenDetails, v.output_token_details];
+  for (const d of details) {
+    if (isObj(d)) {
+      const r = num(d.reasoning_tokens ?? d.reasoningTokens ?? d.reasoning);
+      if (r !== null) {
+        return r;
       }
-      if (prompt === null && completion === null && total === null) {
-        return null;
-      }
-      return { prompt, completion, total, estimated: k === 'tokenUsageEstimate' };
     }
+  }
+  return num(v.reasoningTokens ?? v.reasoning_tokens);
+}
+
+function usageOf(v: Obj, estimated: boolean): Tokens | null {
+  const prompt = num(v.promptTokens ?? v.prompt_tokens ?? v.input_tokens ?? v.inputTokens);
+  const completion = num(v.completionTokens ?? v.completion_tokens ?? v.output_tokens ?? v.outputTokens);
+  let total = num(v.totalTokens ?? v.total_tokens);
+  if (total === null && (prompt !== null || completion !== null)) {
+    total = (prompt ?? 0) + (completion ?? 0);
+  }
+  if (prompt === null && completion === null && total === null) {
     return null;
-  });
+  }
+  return { prompt, completion, total, reasoning: reasoningOf(v), estimated };
+}
+
+function findUsage(root: unknown, keys: string[], estimated: boolean): Tokens | null {
+  return deepFind<Tokens>(root, (k, v) => (keys.includes(k) && isObj(v) ? usageOf(v, estimated) : null));
+}
+
+/** Token counts n8n records on an AI step (agent, chain) in its run metadata: tracing["llm.tokens.*"]. */
+function tracingTokens(tracing: Obj | null): Tokens | null {
+  if (!tracing) {
+    return null;
+  }
+  const prompt = num(tracing['llm.tokens.in']);
+  const completion = num(tracing['llm.tokens.out']);
+  let total = num(tracing['llm.tokens.total']);
+  if (total === null && (prompt !== null || completion !== null)) {
+    total = (prompt ?? 0) + (completion ?? 0);
+  }
+  if (prompt === null && completion === null && total === null) {
+    return null;
+  }
+  return { prompt, completion, total, reasoning: num(tracing['llm.tokens.reasoning']), estimated: tracing['llm.tokens.estimated'] === true };
+}
+
+/**
+ * The provider's reported usage when it is there, otherwise n8n's estimate. A model node whose metadata says
+ * the provider reported no usage (tracing["n8n.llm.usage_reported"] = false) is an estimate whatever the key.
+ */
+function findTokens(input: unknown, output: unknown, tracing: Obj | null): Tokens | null {
+  const t =
+    findUsage(output, REPORTED_USAGE_KEYS, false) ??
+    findUsage(input, REPORTED_USAGE_KEYS, false) ??
+    findUsage(output, ESTIMATED_USAGE_KEYS, true) ??
+    findUsage(input, ESTIMATED_USAGE_KEYS, true) ??
+    tracingTokens(tracing);
+  if (t && tracing?.['n8n.llm.usage_reported'] === false) {
+    t.estimated = true;
+  }
+  return t;
 }
 
 function messageText(m: unknown): string | null {
@@ -257,12 +326,19 @@ function modelFromParams(node: Obj | undefined): string | null {
   return null;
 }
 
-function extractLlm(type: string | null, input: unknown, output: unknown, wfNode: Obj | undefined, hasAiConnections: boolean): LlmInfo | null {
+function extractLlm(
+  type: string | null,
+  input: unknown,
+  output: unknown,
+  wfNode: Obj | undefined,
+  hasAiConnections: boolean,
+  tracing: Obj | null
+): LlmInfo | null {
   const isAi = hasAiConnections || (type !== null && LANGCHAIN_TYPE.test(type));
   if (!isAi) {
     return null;
   }
-  const tokens = findTokens(output) ?? findTokens(input);
+  const tokens = findTokens(input, output, tracing);
   const prompt = findPrompt(input);
   const response = findResponse(output);
   if (!tokens && !prompt && !response) {
@@ -278,7 +354,10 @@ function extractLlm(type: string | null, input: unknown, output: unknown, wfNode
     prompt_tokens: tokens?.prompt ?? null,
     completion_tokens: tokens?.completion ?? null,
     total_tokens: tokens?.total ?? null,
+    reasoning_tokens: tokens?.reasoning ?? null,
+    tokens_estimated: tokens?.estimated ?? false,
     estimated: tokens?.estimated ?? false,
+    tokens_counted_on: null,
   };
 }
 
@@ -354,7 +433,7 @@ export function inspectExecution(raw: Obj, opts: InspectOptions): Inspection {
         error,
         input,
         output,
-        llm: extractLlm(type, input, output, wfNode, hasAi),
+        llm: extractLlm(type, input, output, wfNode, hasAi, isObj(run.metadata) && isObj(run.metadata.tracing) ? run.metadata.tracing : null),
         _order: num(run.executionIndex) ?? Number.MAX_SAFE_INTEGER,
       });
     });
@@ -362,8 +441,7 @@ export function inspectExecution(raw: Obj, opts: InspectOptions): Inspection {
 
   nodes.sort((a, b) => (a.start_time ?? Infinity) - (b.start_time ?? Infinity) || a._order - b._order);
 
-  const llmNodes = nodes.filter((n) => n.llm && (n.llm.total_tokens !== null || n.llm.prompt_tokens !== null));
-  const sum = (f: (l: LlmInfo) => number | null) => llmNodes.reduce((acc, n) => acc + (f(n.llm!) ?? 0), 0);
+  markCountedOnSubNodes(nodes, workflowData);
 
   const started = str(raw.startedAt);
   const stopped = str(raw.stoppedAt);
@@ -385,12 +463,109 @@ export function inspectExecution(raw: Obj, opts: InspectOptions): Inspection {
       error: topErr ? { message: str(topErr.message) ?? 'Unknown error', node: topErrNode ?? str(resultData.lastNodeExecuted) } : null,
     },
     nodes: nodes.map(({ _order, ...n }) => n),
-    llm_summary: {
-      calls: nodes.filter((n) => n.llm).length,
-      prompt_tokens: sum((l) => l.prompt_tokens),
-      completion_tokens: sum((l) => l.completion_tokens),
-      total_tokens: sum((l) => l.total_tokens),
-    },
+    llm_summary: summarizeLlm(nodes),
     n8n_url: opts.n8nUrl,
   };
+}
+
+const hasTokens = (l: LlmInfo | null): l is LlmInfo => l !== null && (l.total_tokens !== null || l.prompt_tokens !== null || l.completion_tokens !== null);
+
+/**
+ * An AI step (agent, chain) and its model sub-node both report the tokens of the same call. Keeps the model
+ * node's count (one per call, with the provider's usage when reported) and marks the step's count as already
+ * counted there. Sub-nodes come from the workflow's ai_* connections; without the workflow, any model node
+ * that reported tokens is taken to hold them.
+ */
+function markCountedOnSubNodes(nodes: InspectedNode[], workflow: Obj | null): void {
+  const subNodesOf = new Map<string, string[]>();
+  const connections = isObj(workflow?.connections) ? workflow.connections : null;
+  if (connections) {
+    for (const [from, byType] of Object.entries(connections)) {
+      if (!isObj(byType)) {
+        continue;
+      }
+      for (const [type, branches] of Object.entries(byType)) {
+        if (!type.startsWith('ai_')) {
+          continue;
+        }
+        for (const c of arr(branches).flatMap(arr)) {
+          if (isObj(c) && typeof c.node === 'string') {
+            subNodesOf.set(c.node, [...(subNodesOf.get(c.node) ?? []), from]);
+          }
+        }
+      }
+    }
+  }
+  const withLlm = new Set(nodes.filter((n) => n.llm).map((n) => n.name));
+  const withTokens = new Set(nodes.filter((n) => hasTokens(n.llm)).map((n) => n.name));
+  const modelNodes = nodes.filter((n) => hasTokens(n.llm) && n.output.some((b) => b.connection === 'ai_languageModel')).map((n) => n.name);
+  for (const n of nodes) {
+    // a sub-node (its output goes to another AI node) holds its own count
+    if (!n.llm || n.output.some((b) => b.connection.startsWith('ai_'))) {
+      continue;
+    }
+    const subs = (connections ? (subNodesOf.get(n.name) ?? []) : modelNodes).filter((s) => s !== n.name);
+    // a step with tokens defers to a sub-node with tokens; a step without any is the same call as its model node
+    const holder = subs.find((s) => withTokens.has(s)) ?? (hasTokens(n.llm) ? undefined : subs.find((s) => withLlm.has(s)));
+    if (holder) {
+      n.llm.tokens_counted_on = holder;
+    } else if (hasTokens(n.llm)) {
+      // only the step has counts: its model node's runs without any are the same calls
+      for (const sub of nodes) {
+        const l = sub.llm;
+        if (l && subs.includes(sub.name) && !withTokens.has(sub.name)) {
+          l.tokens_counted_on = n.name;
+        }
+      }
+    }
+  }
+}
+
+function summarizeLlm(nodes: InspectedNode[]): LlmSummary {
+  const calls = nodes.filter((n) => n.llm && n.llm.tokens_counted_on === null);
+  const counted = calls.map((n) => n.llm!).filter(hasTokens);
+  const sum = (f: (l: LlmInfo) => number | null) => counted.reduce((acc, l) => acc + (f(l) ?? 0), 0);
+  const withReasoning = counted.filter((l) => l.reasoning_tokens !== null);
+  return {
+    calls: calls.length,
+    prompt_tokens: sum((l) => l.prompt_tokens),
+    completion_tokens: sum((l) => l.completion_tokens),
+    total_tokens: sum((l) => l.total_tokens),
+    reasoning_tokens: withReasoning.length ? sum((l) => l.reasoning_tokens) : null,
+    tokens_estimated: counted.some((l) => l.tokens_estimated),
+  };
+}
+
+/** True when at least one LLM call (counted once) reported or estimated tokens. */
+export function hasTokenUsage(inspection: Pick<Inspection, 'nodes'>): boolean {
+  return inspection.nodes.some((n) => hasTokens(n.llm) && n.llm.tokens_counted_on === null);
+}
+
+/**
+ * Whether a run's saved token_count (sent by the workflow) comes from n8n's estimates, judged from the calls
+ * in its execution data: all estimated → true, none → false; when both kinds are there, the count must match
+ * the total or a single call. null when it can't be told.
+ */
+export function tokenCountEstimated(count: number, inspection: Pick<Inspection, 'nodes' | 'llm_summary'>): boolean | null {
+  const counted = inspection.nodes.map((n) => n.llm).filter((l): l is LlmInfo => hasTokens(l) && l.tokens_counted_on === null);
+  if (!counted.length) {
+    return null;
+  }
+  if (counted.every((l) => l.tokens_estimated)) {
+    return true;
+  }
+  if (!counted.some((l) => l.tokens_estimated)) {
+    return false;
+  }
+  if (count === inspection.llm_summary.total_tokens) {
+    return true;
+  }
+  const reported = counted.filter((l) => !l.tokens_estimated);
+  if (reported.some((l) => l.total_tokens === count) || reported.reduce((a, l) => a + (l.total_tokens ?? 0), 0) === count) {
+    return false;
+  }
+  if (counted.some((l) => l.tokens_estimated && l.total_tokens === count)) {
+    return true;
+  }
+  return null;
 }

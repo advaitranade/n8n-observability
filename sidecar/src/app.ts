@@ -5,9 +5,11 @@ import type { Config } from './config.js';
 import type { Store } from './db/index.js';
 import { Enricher } from './enricher.js';
 import { inspectExecution } from './inspector.js';
+import { MissedRunPoller } from './missedRuns.js';
 import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.js';
 import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
 import type { ExecutionRow, TelemetryEvent } from './types.js';
+import { WorkflowCatalog } from './workflows.js';
 
 export interface AppDeps {
   config: Config;
@@ -75,6 +77,8 @@ const listQuerySchema = {
     error_signature: { type: 'string', maxLength: 300 },
     error_item: { type: 'string', maxLength: 200 },
     failed_node: { type: 'string', maxLength: 300 },
+    correlation_id: { type: 'string', maxLength: 200 },
+    empty_result: { type: 'boolean' },
     q: { type: 'string', maxLength: 200 },
     limit: { type: 'integer', minimum: 1, maximum: 1000, default: 200 },
     offset: { type: 'integer', minimum: 0, default: 0 },
@@ -101,13 +105,50 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     trustProxy: true,
   });
 
+  const catalog = new WorkflowCatalog(n8n, config.telemetryWorkflows);
   const enricher = new Enricher(store, n8n, {
       delayMs: config.enrichDelayMs,
       maxAttempts: config.enrichMaxAttempts,
       captureWebhookData: config.captureWebhookData,
       webhookMaxBodyBytes: config.webhookMaxBodyBytes,
+      correlationPaths: config.correlationIdPaths,
+      emptyResultCheck: config.emptyResultCheck,
+      resultWorkflows: config.emptyResultWorkflows,
+      tokenCountCheck: config.tokenCountCheck,
+      waitTimeCheck: config.waitTimeCheck,
+      maxItemsPerNode: config.maxItemsPerNode,
+      catalog,
     }, app.log);
-  app.addHook('onClose', async () => enricher.close());
+  const missedRuns = new MissedRunPoller(
+    store,
+    n8n,
+    catalog,
+    enricher,
+    { intervalMs: config.missedRunPollMs, lookbackMs: config.missedRunLookbackMs },
+    app.log
+  );
+  let tokenBackfill: NodeJS.Timeout | undefined;
+  app.addHook('onClose', async () => {
+    clearTimeout(tokenBackfill);
+    missedRuns.stop();
+    enricher.close();
+  });
+  app.addHook('onReady', async () => missedRuns.start());
+  // Token counts for stored runs n8n still has; in the background so startup is not held up.
+  app.addHook('onReady', async () => {
+    if (!enricher.enabled) {
+      return;
+    }
+    tokenBackfill = setTimeout(() => {
+      if (!enricher.enabled) {
+        return;
+      }
+      enricher
+        .backfillExecutionData()
+        .then((r) => r.checked + r.missing + r.failed > 0 && app.log.info(r, 'filled in token counts and waiting times'))
+        .catch((err: unknown) => app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'execution data backfill failed'));
+    }, 5_000).unref();
+  });
   // The enrichment queue is in memory: resume it for recent rows that still lack timing.
   app.addHook('onReady', async () => {
     if (!enricher.enabled) {
@@ -155,10 +196,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       health: 'GET /health',
       ingest_error: 'POST /ingest/error',
       ingest_run: 'POST /ingest/run',
-      executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&q=&limit=&offset=',
+      executions: 'GET /api/executions?from=&to=&status=&workflow=&outcome_tag=&error_signature=&failed_node=&error_item=&correlation_id=&empty_result=true&q=&limit=&offset=',
       execution: 'GET /api/executions/:executionId',
       webhook_data: 'GET /api/executions/:executionId/webhook',
-      stats: 'GET /api/stats?from=&to=&workflow=',
+      stats: 'GET /api/stats?from=&to=&workflow=&all_runs=true',
+      daily_totals: 'GET /api/stats/daily?from=&to=&workflow=',
       n8n_execution: 'GET /api/n8n/execution/:executionId',
     },
   }));
@@ -170,7 +212,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     } catch {
       db = false;
     }
-    return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount };
+    return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount, missed_run_poll: missedRuns.enabled };
   });
 
   // ---------------------------------------------------------------- ingestion (n8n -> sidecar)
@@ -184,7 +226,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         rows.push(row);
         if (
           row.execution_id &&
-          (row.duration_ms === null || row.started_at === null || (config.captureWebhookData && !(await store.hasPayload(row.execution_id).catch(() => true))))
+          (row.duration_ms === null ||
+            row.started_at === null ||
+            enricher.needsEmptyCheck(row) ||
+            enricher.needsTokenCheck(row) ||
+            enricher.needsDataRead(row) ||
+            (config.captureWebhookData && !(await store.hasPayload(row.execution_id).catch(() => true))))
         ) {
           enricher.schedule(row.execution_id);
         }
@@ -229,6 +276,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         error_item: typeof q.error_item === 'string' && q.error_item ? q.error_item : undefined,
         // "failed_node=" (empty) selects executions without a failed node
         failed_node: typeof q.failed_node === 'string' ? q.failed_node || null : undefined,
+        correlation_id: typeof q.correlation_id === 'string' && q.correlation_id ? q.correlation_id : undefined,
+        empty_result: q.empty_result === true ? true : undefined,
         q: typeof q.q === 'string' && q.q.trim() ? q.q.trim() : undefined,
         limit: Number(q.limit ?? 200),
         offset: Number(q.offset ?? 0),
@@ -263,10 +312,24 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
     api.get(
       '/api/stats',
+      {
+        schema: {
+          querystring: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, workflow: { type: 'string' }, all_runs: { type: 'boolean' } } },
+        },
+      },
+      async (req) => {
+        const q = req.query as Record<string, unknown>;
+        return store.stats({ from: timeParam(q.from, 'from'), to: timeParam(q.to, 'to'), workflow: csv(q.workflow), all_runs: q.all_runs === true });
+      }
+    );
+
+    // Daily totals per workflow (counted like n8n Insights), also for days whose detailed rows were pruned.
+    api.get(
+      '/api/stats/daily',
       { schema: { querystring: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, workflow: { type: 'string' } } } } },
       async (req) => {
         const q = req.query as Record<string, unknown>;
-        return store.stats({ from: timeParam(q.from, 'from'), to: timeParam(q.to, 'to'), workflow: csv(q.workflow) });
+        return { items: await store.daily({ from: timeParam(q.from, 'from'), to: timeParam(q.to, 'to'), workflow: csv(q.workflow) }) };
       }
     );
 

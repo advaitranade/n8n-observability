@@ -73,8 +73,18 @@ for (const d of drivers) {
       );
     });
 
-    it('prunes old rows', async () => {
+    it('prunes old rows, whole UTC days only', async () => {
+      const dayStart = Math.floor(t0 / 86_400_000) * 86_400_000;
+      // a cutoff inside a day keeps that day whole
+      expect(await store.prune(t0 + 15)).toBe(0);
+      expect((await store.list({ limit: 10, offset: 0 })).total).toBe(3);
+      await store.upsert(normalizeRunPayload({ workflow_id: 'w', execution_id: 'yesterday' }, opts, dayStart - 1));
       expect(await store.prune(t0 + 15)).toBe(1);
+      expect(await store.getByExecutionId('yesterday')).toBeNull();
+      // the error run e1 and the two orphans share t0's day: drop e1 to keep the rows the next tests expect
+      await store.prune(dayStart + 86_400_000);
+      await store.upsert(normalizeErrorPayload({ trigger: { error: { message: 'x' } }, workflow: { id: 'w' } }, t0 + 20));
+      await store.upsert(normalizeErrorPayload({ trigger: { error: { message: 'x' } }, workflow: { id: 'w' } }, t0 + 20));
       expect((await store.list({ limit: 10, offset: 0 })).total).toBe(2);
       expect(await store.ping()).toBe(true);
       expect(await store.missingTiming(0, 10)).toEqual([]); // remaining rows have no execution id
@@ -100,6 +110,7 @@ for (const d of drivers) {
         params: {},
         body: { order: { id: 7, items: [1, 2] } },
         truncated: true,
+        correlation_id: null,
         ts: t0,
       });
       expect(await store.hasPayload('p_new')).toBe(true);
@@ -161,7 +172,7 @@ for (const d of drivers) {
         expect(repeated).toMatchObject({
           count: 20,
           distinct_items: 1,
-          top_items: [{ item: 'D-412', count: 20 }],
+          top_items: [{ item: 'D-412', count: 20, kind: 'message' }],
           peak_per_minute: 1,
           first_seen: t1 + 5_000,
           last_seen: t1 + 19 * MIN + 5_000,
@@ -172,7 +183,7 @@ for (const d of drivers) {
         const burst = await group('Sync failed for contact <n> (timeout of <duration> exceeded)');
         expect(burst).toMatchObject({ count: 20, distinct_items: 20, peak_per_minute: 20, first_seen: t1 + 30 * MIN, last_seen: t1 + 30 * MIN + 19_000 });
         // the duration "30000ms" is not an item; top 5 are the contacts (ties sorted by name)
-        expect(burst.top_items).toEqual(['10001', '10002', '10003', '10004', '10005'].map((item) => ({ item, count: 1 })));
+        expect(burst.top_items).toEqual(['10001', '10002', '10003', '10004', '10005'].map((item) => ({ item, count: 1, kind: 'message' })));
       });
 
       it('reports no items, not a guess, when messages name none', async () => {
@@ -201,7 +212,7 @@ for (const d of drivers) {
           ['legacy_1', 'wf_items', 'error', 'Customer CUS-0042 not found', 'Customer <id> not found', legacyTs, legacyTs, legacyTs]
         );
         const g = await group('Customer <id> not found');
-        expect(g).toMatchObject({ count: 1, distinct_items: 1, top_items: [{ item: 'CUS-0042', count: 1 }], first_seen: legacyTs, last_seen: legacyTs });
+        expect(g).toMatchObject({ count: 1, distinct_items: 1, top_items: [{ item: 'CUS-0042', count: 1, kind: 'message' }], first_seen: legacyTs, last_seen: legacyTs });
         expect((await store.list({ error_item: 'CUS-0042', limit: 10, offset: 0 })).items.map((r) => r.execution_id)).toEqual(['legacy_1']);
       });
     });
@@ -290,6 +301,149 @@ for (const d of drivers) {
       const again = new SqlStore(driver);
       await again.init();
       expect(again.signatureMigration).toBeNull();
+    });
+
+    describe('correlation ids', () => {
+      const t2 = t0 + 20 * 86_400_000;
+      const MIN = 60_000;
+      const range = (wf: string) => ({ from: t2, to: t2 + 60 * MIN, workflow: [wf] });
+      const fail = (wf: string, id: string, extra: Record<string, unknown> = {}, ts = t2) =>
+        store.upsert(normalizeErrorPayload({ execution: { id, error: { message: 'Payment gateway timeout' } }, workflow: { id: wf }, ...extra }, ts));
+      const onlyGroup = async (wf: string) => {
+        const { error_groups } = await store.stats(range(wf));
+        expect(error_groups).toHaveLength(1);
+        return error_groups[0]!;
+      };
+      const payload = (execution_id: string, correlation_id: string | null) => ({
+        execution_id, workflow_id: null, node_name: 'Webhook', node_type: 'n8n-nodes-base.webhook', method: 'POST', webhook_url: null,
+        headers: {}, query: null, params: null, body: { order_id: correlation_id }, binary: null, truncated: false, correlation_id, ts: t2, captured_at: t2,
+      });
+
+      it('counts one order failing 5 times as one item', async () => {
+        for (let i = 0; i < 5; i++) {
+          await fail('wf_one', `one_${i}`, { correlation_id: 'ORD-1' }, t2 + i * MIN);
+        }
+        const g = await onlyGroup('wf_one');
+        expect(g).toMatchObject({ count: 5, distinct_items: 1, top_items: [{ item: 'ORD-1', count: 5, kind: 'correlation' }], unidentified_count: 0 });
+      });
+
+      it('counts 5 orders failing once as 5 items', async () => {
+        for (let i = 1; i <= 5; i++) {
+          await fail('wf_five', `five_${i}`, { correlation_id: `ORD-${i}` }, t2 + i * 1000);
+        }
+        const g = await onlyGroup('wf_five');
+        expect(g).toMatchObject({ count: 5, distinct_items: 5, peak_per_minute: 5 });
+        expect(g.top_items.map((t) => [t.item, t.count, t.kind])).toEqual([1, 2, 3, 4, 5].map((i) => [`ORD-${i}`, 1, 'correlation']));
+      });
+
+      it('gives a redelivered webhook the same id as the first delivery', async () => {
+        await fail('wf_redeliver', 'deliv_1');
+        await fail('wf_redeliver', 'deliv_2', {}, t2 + MIN);
+        await store.savePayload(payload('deliv_1', 'evt_77'));
+        await store.savePayload(payload('deliv_2', 'evt_77'));
+        expect((await store.getByExecutionId('deliv_2'))).toMatchObject({ correlation_id: 'evt_77', correlation_source: 'webhook' });
+        expect((await store.getPayload('deliv_1'))?.correlation_id).toBe('evt_77');
+        expect(await onlyGroup('wf_redeliver')).toMatchObject({ count: 2, distinct_items: 1, top_items: [{ item: 'evt_77', count: 2, kind: 'correlation' }] });
+        const runs = await store.list({ correlation_id: 'evt_77', limit: 10, offset: 0 });
+        expect(runs.items.map((r) => r.execution_id).sort()).toEqual(['deliv_1', 'deliv_2']);
+      });
+
+      it('lets a retry inherit the id of the run it retries', async () => {
+        await fail('wf_retry', 'orig_1');
+        await store.savePayload(payload('orig_1', 'ORD-9'));
+        const retry = await fail('wf_retry', 'retry_1', { execution: { id: 'retry_1', retryOf: 'orig_1', error: { message: 'Payment gateway timeout' } } }, t2 + MIN);
+        expect(retry).toMatchObject({ retry_of: 'orig_1', correlation_id: 'ORD-9', correlation_source: 'retry' });
+
+        // a retry recorded before the original's id is known gets it when the original's request is stored, down the chain
+        await fail('wf_retry', 'orig_2');
+        await fail('wf_retry', 'retry_2a', { execution: { id: 'retry_2a', retryOf: 'orig_2', error: { message: 'Payment gateway timeout' } } }, t2 + MIN);
+        await fail('wf_retry', 'retry_2b', { execution: { id: 'retry_2b', retryOf: 'retry_2a', error: { message: 'Payment gateway timeout' } } }, t2 + 2 * MIN);
+        expect((await store.getByExecutionId('retry_2b'))?.correlation_id).toBeNull();
+        await store.savePayload(payload('orig_2', 'ORD-10'));
+        expect((await store.getByExecutionId('retry_2a'))?.correlation_id).toBe('ORD-10');
+        expect((await store.getByExecutionId('retry_2b'))?.correlation_id).toBe('ORD-10');
+
+        // the retry's own webhook request does not replace the inherited id; an id sent on ingest does
+        await store.savePayload(payload('retry_1', 'something-else'));
+        expect((await store.getByExecutionId('retry_1'))?.correlation_id).toBe('ORD-9');
+        await store.upsert(normalizeRunPayload({ workflow_id: 'wf_retry', execution_id: 'retry_1', status: 'error', correlation_id: 'ORD-9b' }, opts, t2 + MIN));
+        expect((await store.getByExecutionId('retry_1'))).toMatchObject({ correlation_id: 'ORD-9b', correlation_source: 'ingest' });
+
+        const g = await onlyGroup('wf_retry');
+        expect(g).toMatchObject({ count: 5, distinct_items: 3 });
+        expect(g.top_items.map((t) => [t.item, t.count])).toEqual([['ORD-10', 3], ['ORD-9', 1], ['ORD-9b', 1]]);
+      });
+
+      it('falls back to the id in the error message for runs without a correlation id', async () => {
+        await store.upsert(normalizeErrorPayload({ execution: { id: 'mix_1', error: { message: 'Order D-77 failed' } }, workflow: { id: 'wf_mix' } }, t2));
+        await store.upsert(normalizeErrorPayload({ execution: { id: 'mix_2', error: { message: 'Order D-78 failed' } }, workflow: { id: 'wf_mix' }, correlation_id: 'ORD-78' }, t2 + 1));
+        const g = await onlyGroup('wf_mix');
+        expect(g.top_items).toEqual([
+          { item: 'D-77', count: 1, kind: 'message' },
+          { item: 'ORD-78', count: 1, kind: 'correlation' },
+        ]);
+        // the message item filter only matches runs counted under the message item
+        expect((await store.list({ ...range('wf_mix'), error_item: 'D-77', limit: 10, offset: 0 })).items.map((r) => r.execution_id)).toEqual(['mix_1']);
+        expect((await store.list({ ...range('wf_mix'), error_item: 'D-78', limit: 10, offset: 0 })).total).toBe(0);
+      });
+    });
+  });
+
+  describe.skipIf(!d.enabled)(`correlation id fill for existing rows on ${d.name}`, () => {
+    it('adds the column to an older database and fills it from stored webhook requests', async () => {
+      const driver = d.make();
+      for (const t of ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1']) {
+        await driver.exec(`DROP TABLE IF EXISTS ${t}`);
+      }
+      // the schema of the previous release: no correlation columns
+      await driver.exec(`CREATE TABLE executions (
+        id ${d.name === 'postgres' ? 'BIGSERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT'}, execution_id TEXT, workflow_id TEXT, workflow_name TEXT,
+        status TEXT NOT NULL, outcome_tag TEXT, failed_node TEXT, error_message TEXT, error_stack TEXT, error_signature TEXT, duration_ms BIGINT,
+        token_count BIGINT, mode TEXT, execution_url TEXT, retry_of TEXT, metadata_json TEXT, has_error_event INTEGER NOT NULL DEFAULT 0,
+        has_run_event INTEGER NOT NULL DEFAULT 0, started_at BIGINT, finished_at BIGINT, ts BIGINT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)`);
+      await driver.exec('CREATE UNIQUE INDEX ux_executions_execution_id ON executions (execution_id)');
+      await driver.exec(`CREATE TABLE webhook_payloads (execution_id TEXT PRIMARY KEY, workflow_id TEXT, node_name TEXT, node_type TEXT, method TEXT,
+        webhook_url TEXT, headers_json TEXT, query_json TEXT, params_json TEXT, body_json TEXT, binary_json TEXT, truncated INTEGER NOT NULL DEFAULT 0,
+        ts BIGINT NOT NULL, captured_at BIGINT NOT NULL)`);
+      const rows: Array<[string, string | null]> = [['old_1', null], ['old_2', null], ['old_3', null], ['old_retry', 'old_1']];
+      for (const [id, retryOf] of rows) {
+        await driver.query(
+          `INSERT INTO executions (execution_id, workflow_id, status, error_message, error_signature, retry_of, ts, created_at, updated_at)
+           VALUES (?, 'w_old', 'error', 'Payment gateway timeout', 'Payment gateway timeout', ?, 1, 1, 1)`,
+          [id, retryOf]
+        );
+      }
+      const savePayload = (id: string, headers: unknown, body: unknown) =>
+        driver.query(
+          `INSERT INTO webhook_payloads (execution_id, headers_json, query_json, params_json, body_json, truncated, ts, captured_at)
+           VALUES (?, ?, 'null', 'null', ?, 0, 1, 1)`,
+          [id, JSON.stringify(headers), JSON.stringify(body)]
+        );
+      await savePayload('old_1', { 'X-Correlation-Id': 'corr-1' }, { order_id: 'ORD-1' }); // the header path comes first
+      await savePayload('old_2', {}, { order_id: 'ORD-1', token: '[REDACTED]' }); // redelivery of the same order
+      await savePayload('old_3', {}, { token: '[REDACTED]' }); // only a secret field: no id
+
+      const store = new SqlStore(driver, { correlationPaths: [['headers', 'x-correlation-id'], ['body', 'token'], ['body', 'order_id']] });
+      await store.init();
+      expect(store.correlationMigration).toMatchObject({ scanned: 3, filled: 3, pathsChanged: false });
+      const byId = async (id: string) => (await store.getByExecutionId(id))!;
+      expect(await byId('old_1')).toMatchObject({ correlation_id: 'corr-1', correlation_source: 'webhook', error_message: 'Payment gateway timeout' });
+      expect(await byId('old_2')).toMatchObject({ correlation_id: 'ORD-1', correlation_source: 'webhook' });
+      expect(await byId('old_3')).toMatchObject({ correlation_id: null });
+      expect(await byId('old_retry')).toMatchObject({ correlation_id: 'corr-1', correlation_source: 'retry' });
+      expect((await store.getPayload('old_1'))?.correlation_id).toBe('corr-1');
+      expect((await store.list({ limit: 10, offset: 0 })).total).toBe(4); // nothing lost
+
+      // same paths: nothing to do; changed paths: ids read from requests are recalculated
+      const again = new SqlStore(driver, { correlationPaths: [['headers', 'x-correlation-id'], ['body', 'token'], ['body', 'order_id']] });
+      await again.init();
+      expect(again.correlationMigration).toBeNull();
+      const changed = new SqlStore(driver, { correlationPaths: [['body', 'order_id']] });
+      await changed.init();
+      expect(changed.correlationMigration).toMatchObject({ pathsChanged: true });
+      expect(await byId('old_1')).toMatchObject({ correlation_id: 'ORD-1' });
+      expect(await byId('old_retry')).toMatchObject({ correlation_id: 'ORD-1', correlation_source: 'retry' });
+      await driver.close();
     });
   });
 }

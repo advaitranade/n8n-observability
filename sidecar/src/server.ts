@@ -16,6 +16,9 @@ async function main() {
   if (store.signatureMigration?.changed) {
     app.log.info(store.signatureMigration, 'recalculated stored error signatures for the new grouping rules');
   }
+  if (store.correlationMigration?.filled || store.correlationMigration?.pathsChanged) {
+    app.log.info(store.correlationMigration, 'filled in correlation ids from stored webhook requests');
+  }
   if (!config.ingestToken) {
     app.log.warn('INGEST_TOKEN is not set: /ingest/* accepts unauthenticated requests');
   }
@@ -24,7 +27,8 @@ async function main() {
   if (config.retentionDays > 0) {
     const prune = async () => {
       try {
-        const removed = await store.prune(Date.now() - config.retentionDays * 86_400_000);
+        const now = Date.now();
+        const removed = await store.prune(now - config.retentionDays * 86_400_000, now - config.dailyTotalsRetentionDays * 86_400_000);
         if (removed) {
           app.log.info({ removed }, 'pruned old telemetry');
         }

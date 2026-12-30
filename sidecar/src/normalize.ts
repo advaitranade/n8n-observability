@@ -20,6 +20,21 @@ function str(v: unknown, max = 2000): string | null {
   return t === '' ? null : t.slice(0, max);
 }
 
+/** true/false sent as a boolean, "true"/"false", 1/0 or "yes"/"no"; null otherwise. */
+function bool(v: unknown): boolean | null {
+  if (typeof v === 'boolean') {
+    return v;
+  }
+  if (typeof v === 'number') {
+    return v === 1 ? true : v === 0 ? false : null;
+  }
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    return ['true', '1', 'yes'].includes(t) ? true : ['false', '0', 'no'].includes(t) ? false : null;
+  }
+  return null;
+}
+
 function num(v: unknown): number | null {
   if (v === undefined || v === null || v === '') {
     return null;
@@ -382,6 +397,7 @@ export function normalizeErrorPayload(body: unknown, now = Date.now()): Telemetr
     str(err.message, 4000) ??
     str(err.description, 4000) ??
     (Object.keys(err).length ? 'Unknown error' : null);
+  const description = str(json.error_description, 4000) ?? str(err.description, 4000);
 
   const workflow_id = str(json.workflow_id, 128) ?? str(workflow.id, 128);
   const workflow_name = str(json.workflow_name, 512) ?? str(workflow.name, 512);
@@ -391,6 +407,7 @@ export function normalizeErrorPayload(body: unknown, now = Date.now()): Telemetr
 
   const started_at = parseTime(json.started_at);
   const finished_at = parseTime(json.finished_at) ?? now;
+  const sentTag = normalizeTag(json.outcome_tag);
 
   return {
     source: 'error',
@@ -398,16 +415,20 @@ export function normalizeErrorPayload(body: unknown, now = Date.now()): Telemetr
     workflow_id,
     workflow_name,
     status: 'error',
-    outcome_tag: normalizeTag(json.outcome_tag) ?? 'error',
+    outcome_tag: sentTag ?? 'error',
+    outcome_tag_source: sentTag ? 'workflow' : 'derived',
     failed_node: str(json.failed_node, 512) ?? str(execution.lastNodeExecuted, 512) ?? str(errNode.name, 512),
     error_message,
+    error_description: description && description !== error_message ? description : null,
     error_stack: str(json.error_stack, 16000) ?? str(err.stack, 16000),
     error_signature: errorSignature(error_message),
     duration_ms: num(json.duration_ms) ?? (started_at ? Math.max(0, finished_at - started_at) : null),
     token_count: num(json.token_count),
+    token_count_estimated: num(json.token_count) === null ? null : bool(json.token_count_estimated ?? json.tokens_estimated),
     mode: str(json.mode, 64) ?? str(execution.mode, 64) ?? str(trigger.mode, 64),
     execution_url: str(json.execution_url, 2048) ?? str(execution.url, 2048),
     retry_of: str(json.retry_of, 128) ?? str(execution.retryOf, 128),
+    correlation_id: str(json.correlation_id, 200),
     metadata_json: metadataToJson(json.metadata_json ?? json.metadata),
     started_at,
     finished_at,
@@ -435,6 +456,7 @@ export function normalizeRunPayload(body: unknown, opts: RunNormalizeOptions, no
   }
 
   const error_message = str(body.error_message, 4000);
+  const error_description = str(body.error_description, 4000);
   const failed_node = str(body.failed_node, 512);
   const status = normalizeStatus(body.status, error_message || failed_node ? 'error' : 'success');
   const token_count = num(body.token_count);
@@ -442,6 +464,7 @@ export function normalizeRunPayload(body: unknown, opts: RunNormalizeOptions, no
   const finished_at = parseTime(body.finished_at) ?? now;
 
   let outcome_tag = normalizeTag(body.outcome_tag);
+  const outcome_tag_source = outcome_tag ? 'workflow' : 'derived';
   if (!outcome_tag) {
     if (status === 'error') {
       outcome_tag = 'error';
@@ -459,15 +482,19 @@ export function normalizeRunPayload(body: unknown, opts: RunNormalizeOptions, no
     workflow_name,
     status,
     outcome_tag,
+    outcome_tag_source,
     failed_node,
     error_message,
+    error_description: error_description && error_description !== error_message ? error_description : null,
     error_stack: null,
     error_signature: errorSignature(error_message),
     duration_ms: num(body.duration_ms) ?? (started_at ? Math.max(0, finished_at - started_at) : null),
     token_count,
+    token_count_estimated: token_count === null ? null : bool(body.token_count_estimated ?? body.tokens_estimated),
     mode: str(body.mode, 64),
     execution_url: str(body.execution_url, 2048),
-    retry_of: null,
+    retry_of: str(body.retry_of, 128),
+    correlation_id: str(body.correlation_id, 200),
     metadata_json: metadataToJson(body.metadata_json ?? body.metadata),
     started_at,
     finished_at,
@@ -496,18 +523,41 @@ export function normalizeN8nExecution(raw: unknown, now = Date.now()): Telemetry
     workflow_name: null,
     status,
     outcome_tag: status === 'error' || status === 'crashed' ? 'error' : null,
+    outcome_tag_source: status === 'error' || status === 'crashed' ? 'derived' : null,
     failed_node: null,
     error_message: null,
+    error_description: null,
     error_stack: null,
     error_signature: null,
     duration_ms: started_at !== null && finished_at !== null ? Math.max(0, finished_at - started_at) : null,
     token_count: null,
+    token_count_estimated: null,
     mode: str(raw.mode, 64),
     execution_url: null,
     retry_of: str(raw.retryOf, 128),
+    correlation_id: null,
     metadata_json: null,
     started_at,
     finished_at,
     ts: finished_at ?? started_at ?? now,
   };
+}
+
+/**
+ * Error event for a failed execution that the Global Error Workflow did not report, built from the full
+ * execution (GET /executions/:id?includeData=true).
+ */
+export function errorEventFromExecution(
+  full: Record<string, unknown>,
+  ev: Pick<TelemetryEvent, 'execution_id' | 'workflow_id' | 'workflow_name' | 'mode' | 'started_at' | 'finished_at'>
+): TelemetryEvent {
+  const data = isObj(full.data) ? full.data : {};
+  const resultData = isObj(data.resultData) ? data.resultData : {};
+  const err = isObj(resultData.error) ? resultData.error : { message: 'Execution failed' };
+  return normalizeErrorPayload({
+    execution: { id: ev.execution_id, error: err, lastNodeExecuted: resultData.lastNodeExecuted, mode: ev.mode },
+    workflow: { id: ev.workflow_id, name: ev.workflow_name ?? ev.workflow_id },
+    started_at: ev.started_at,
+    finished_at: ev.finished_at,
+  });
 }

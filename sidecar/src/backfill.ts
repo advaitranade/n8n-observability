@@ -1,6 +1,6 @@
 import type { Store } from './db/store.js';
 import type { N8nClient } from './n8n.js';
-import { normalizeErrorPayload, normalizeN8nExecution } from './normalize.js';
+import { errorEventFromExecution, normalizeN8nExecution } from './normalize.js';
 import { extractWebhookPayload } from './webhook.js';
 
 export interface BackfillOptions {
@@ -15,6 +15,7 @@ export interface BackfillOptions {
   /** Also fetch each execution with includeData=true and store its (redacted) webhook request. */
   webhookData?: boolean;
   webhookMaxBodyBytes?: number;
+  correlationPaths?: string[][];
   log?: (msg: string) => void;
 }
 
@@ -92,18 +93,7 @@ export async function runBackfill(store: Store, n8n: N8nClient, opts: BackfillOp
       if ((ev.status === 'error' || ev.status === 'crashed') && errorDetailBudget > 0 && ev.execution_id) {
         errorDetailBudget--;
         try {
-          const full = await n8n.getExecution(ev.execution_id);
-          const data = isObj(full.data) ? full.data : {};
-          const resultData = isObj(data.resultData) ? data.resultData : {};
-          const err = isObj(resultData.error) ? resultData.error : { message: 'Execution failed' };
-          await store.upsert(
-            normalizeErrorPayload({
-              execution: { id: ev.execution_id, error: err, lastNodeExecuted: resultData.lastNodeExecuted, mode: ev.mode },
-              workflow: { id: ev.workflow_id, name: ev.workflow_name ?? ev.workflow_id },
-              started_at: ev.started_at,
-              finished_at: ev.finished_at,
-            })
-          );
+          await store.upsert(errorEventFromExecution(await n8n.getExecution(ev.execution_id), ev));
         } catch {
           // execution data may already be pruned; the summary row is still useful
         }
@@ -114,7 +104,10 @@ export async function runBackfill(store: Store, n8n: N8nClient, opts: BackfillOp
         try {
           if (!(await store.hasPayload(ev.execution_id))) {
             const full = await n8n.getExecution(ev.execution_id);
-            const payload = extractWebhookPayload(full, full.workflowData ?? null, { maxBodyBytes: opts.webhookMaxBodyBytes ?? 262_144 });
+            const payload = extractWebhookPayload(full, full.workflowData ?? null, {
+              maxBodyBytes: opts.webhookMaxBodyBytes ?? 262_144,
+              correlationPaths: opts.correlationPaths,
+            });
             if (payload) {
               await store.savePayload(payload);
               result.webhookPayloads++;

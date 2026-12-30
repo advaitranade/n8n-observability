@@ -1,4 +1,5 @@
-import { formatDuration, formatNumber, groupSummary, n8nLink, outcomeColor, shortNodeType, sortRows, splitList, statusColor } from './format';
+import { tokenLabel } from './components/TokenCount';
+import { formatDuration, formatNumber, formatShortTime, formatTimestamp, groupSummary, n8nLink, outcomeColor, shortNodeType, sortRows, splitList, statusColor } from './format';
 import { buildQueryString } from './api';
 
 describe('format helpers', () => {
@@ -69,5 +70,26 @@ describe('groupSummary', () => {
   });
   it('degrades to the count on sidecars without item data', () => {
     expect(groupSummary({ ...base, count: 1 })).toBe('1 failure');
+  });
+});
+
+describe('short time and token labels', () => {
+  it('formats table times as "Dec 30, 12:25", with the year only when it is not this year', () => {
+    const t = new Date(2026, 11, 30, 12, 25, 41).getTime();
+    expect(formatShortTime(t, new Date(2026, 11, 31).getTime())).toBe('Dec 30, 12:25');
+    expect(formatShortTime(new Date(2026, 0, 3, 7, 5).getTime(), t)).toBe('Jan 3, 07:05');
+    expect(formatShortTime(t, new Date(2027, 1, 1).getTime())).toBe('Dec 30 2026, 12:25');
+    expect(formatShortTime(null)).toBe('–');
+    expect(formatTimestamp(t)).toBe('2026-12-30 12:25:41');
+  });
+
+  it('says "1 token", "tokens" otherwise, ~ for estimates, and the bare number without the unit', () => {
+    expect(tokenLabel(1)).toBe('1 token');
+    expect(tokenLabel(0)).toBe('0 tokens');
+    expect(tokenLabel(1234)).toBe('1,234 tokens');
+    expect(tokenLabel(11, true)).toBe('~11 tokens');
+    expect(tokenLabel(1, true)).toBe('~1 token');
+    expect(tokenLabel(11, true, false)).toBe('~11');
+    expect(tokenLabel(null)).toBe('—');
   });
 });

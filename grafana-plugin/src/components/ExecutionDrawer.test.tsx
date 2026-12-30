@@ -2,11 +2,45 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SidecarClient, SidecarError } from '../api';
 import { ExecutionDrawer } from './ExecutionDrawer';
-import { inspection, jsonResponse, row } from '../testFixtures';
+import { inspection, jsonResponse, okRow, row } from '../testFixtures';
 
 function clientReturning(impl: () => Promise<Response>) {
   return new SidecarClient({ baseUrl: 'http://sidecar.test', fetchImpl: jest.fn(impl) as unknown as typeof fetch });
 }
+
+describe('ExecutionDrawer empty results', () => {
+  it('lists the empty steps and who set the outcome tag', async () => {
+    const r = { ...okRow, outcome_tag: 'empty_result', outcome_tag_source: 'derived' as const, empty_result: [
+      { node: 'AI Agent', check: 'ai' as const, reason: 'blank answer' },
+      { node: 'Format Reply', check: 'result' as const, reason: 'no items' },
+    ] };
+    render(<ExecutionDrawer row={r} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-outcome')).toHaveTextContent('empty_result (set by the sidecar)');
+    expect(screen.getByTestId('telemetry-empty-result')).toHaveTextContent('AI Agent: blank answer (AI step)');
+    expect(screen.getByTestId('telemetry-empty-result')).toHaveTextContent('Format Reply: no items (final result)');
+  });
+
+  it("shows n8n's error details next to the message", async () => {
+    render(
+      <ExecutionDrawer row={{ ...row, error_description: 'The model `gpt-5-mini` has been deprecated' }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />
+    );
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-error-description')).toHaveTextContent('The model `gpt-5-mini` has been deprecated');
+  });
+
+  it('says when a run was not checked or nothing was empty', async () => {
+    const { unmount } = render(<ExecutionDrawer row={row} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-empty-result')).toHaveTextContent('not checked');
+    expect(screen.getByTestId('telemetry-outcome')).toHaveTextContent('error (set by the sidecar)');
+    unmount();
+    render(<ExecutionDrawer row={{ ...okRow, empty_result: [] }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-empty-result')).toHaveTextContent('none found');
+    expect(screen.getByTestId('telemetry-outcome')).toHaveTextContent('fallback_triggered (sent by the workflow)');
+  });
+});
 
 describe('ExecutionDrawer', () => {
   it('lists nodes chronologically, expands failed nodes and shows I/O toggles', async () => {
@@ -29,7 +63,9 @@ describe('ExecutionDrawer', () => {
     expect(screen.getByText('gpt-4o-mini')).toBeInTheDocument();
     expect(screen.getByText('Human: What is 2+2?')).toBeInTheDocument();
     expect(screen.getByText('2 + 2 = 4')).toBeInTheDocument();
-    expect(screen.getByText(/25 in \/ 7 out \/ 32 total/)).toBeInTheDocument();
+    expect(screen.getByTestId('llm-call-tokens')).toHaveTextContent(/^32 tokens$/);
+    expect(screen.getByTestId('llm-call-tokens')).toHaveAttribute('aria-label', expect.stringContaining('Prompt: 25'));
+    expect(screen.queryByTestId('llm-estimate-note')).not.toBeInTheDocument();
   });
 
   it('uses the n8n URL override for the external link', async () => {
@@ -48,6 +84,21 @@ describe('ExecutionDrawer', () => {
     fireEvent.click(screen.getByText('Telemetry'));
     await waitFor(() => expect(screen.getByText('TypeError: at Format Reply')).toBeInTheDocument());
     expect(screen.getByText('Error Trigger + run telemetry')).toBeInTheDocument();
+  });
+
+  it('shows the correlation id and lets it be clicked to see every run with it', async () => {
+    const onShow = jest.fn();
+    render(<ExecutionDrawer row={row} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} onShowCorrelation={onShow} />);
+    fireEvent.click(await screen.findByTestId('correlation-link'));
+    expect(onShow).toHaveBeenCalledWith('ORD-1');
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-correlation')).toHaveTextContent('ORD-1 (read from the webhook request)');
+  });
+
+  it('shows no correlation link for runs without an id', async () => {
+    render(<ExecutionDrawer row={{ ...row, correlation_id: null }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} onShowCorrelation={jest.fn()} />);
+    await screen.findAllByTestId('node-row');
+    expect(screen.queryByTestId('correlation-link')).not.toBeInTheDocument();
   });
 
   it('surfaces SidecarError status codes', async () => {
@@ -110,5 +161,66 @@ describe('ExecutionDrawer', () => {
       fireEvent.click(screen.getByRole('tab', { name: /^Webhook/ }));
       expect(await screen.findByText(/No webhook data is stored for this execution/)).toBeInTheDocument();
     });
+  });
+});
+
+describe('ExecutionDrawer token counts', () => {
+  const step = inspection.nodes[0]!;
+  const model = inspection.nodes[1]!;
+  const estimatedRun = {
+    ...inspection,
+    nodes: [
+      {
+        ...step,
+        name: 'AI step',
+        type: '@n8n/n8n-nodes-langchain.chainLlm',
+        llm: { model: null, prompt: 'hi', response: '', prompt_tokens: 12, completion_tokens: 0, total_tokens: 12, tokens_estimated: true, estimated: true, tokens_counted_on: 'OpenAI Chat Model' },
+      },
+      {
+        ...model,
+        llm: { ...model.llm!, response: '', prompt_tokens: 12, completion_tokens: 0, total_tokens: 12, reasoning_tokens: null, tokens_estimated: true, estimated: true, tokens_counted_on: null },
+      },
+    ],
+    llm_summary: { calls: 1, prompt_tokens: 12, completion_tokens: 0, total_tokens: 12, reasoning_tokens: null, tokens_estimated: true },
+  };
+
+  it('marks n8n estimates with ~ and explains them, and counts an AI step and its model once', async () => {
+    render(<ExecutionDrawer row={row} client={clientReturning(async () => jsonResponse(estimatedRun))} onClose={jest.fn()} />);
+    const badges = await screen.findAllByTestId('node-tokens');
+    expect(badges.map((b) => b.textContent)).toEqual(['~12 tokens', '~12 tokens']);
+    // two cards (the AI step and its model) but one call: the tab counts calls, like the "LLM calls" tile
+    expect(screen.getByRole('tab', { name: /LLM/ })).toHaveTextContent(/^LLM1$/);
+    fireEvent.click(screen.getByText('LLM'));
+    expect(screen.getByText('LLM calls').parentElement).toHaveTextContent('1');
+    const calls = screen.getAllByTestId('llm-call-tokens');
+    expect(calls[1]).toHaveTextContent(/^~12 tokens$/);
+    expect(calls[1]).toHaveAttribute('aria-label', expect.stringContaining('Response: 0'));
+    expect(screen.getByText(/counted on OpenAI Chat Model/)).toBeInTheDocument();
+    expect(screen.getByTestId('llm-estimate-note')).toHaveTextContent("Estimated by n8n from visible text. Hidden reasoning tokens aren't included, so the billed amount may be higher.");
+    expect(screen.getByText('Total tokens').parentElement).toHaveTextContent('~12');
+    // hover shows the split
+    fireEvent.mouseEnter(calls[1]!);
+    fireEvent.focus(calls[1]!);
+    expect(await screen.findByTestId('llm-call-tokens-tooltip')).toHaveTextContent(/Prompt: 12.*Response: 0/);
+  });
+
+  it('shows reported counts without ~ and the reasoning tokens when known', async () => {
+    const reported = {
+      ...inspection,
+      nodes: inspection.nodes.map((n) => (n.llm ? { ...n, llm: { ...n.llm, prompt_tokens: 120, completion_tokens: 80, total_tokens: 200, reasoning_tokens: 64, tokens_estimated: false } } : n)),
+      llm_summary: { calls: 1, prompt_tokens: 120, completion_tokens: 80, total_tokens: 200, reasoning_tokens: 64, tokens_estimated: false },
+    };
+    render(<ExecutionDrawer row={row} client={clientReturning(async () => jsonResponse(reported))} onClose={jest.fn()} />);
+    expect(await screen.findByTestId('node-tokens')).toHaveTextContent(/^200 tokens$/);
+    fireEvent.click(screen.getByText('LLM'));
+    expect(screen.getByTestId('llm-call-tokens')).toHaveAttribute('aria-label', expect.stringMatching(/Reported by the model provider.*Prompt: 120.*Response: 80.*Reasoning: 64/s));
+    expect(screen.getByText('Reasoning tokens').parentElement).toHaveTextContent('64');
+    expect(screen.queryByTestId('llm-estimate-note')).not.toBeInTheDocument();
+  });
+
+  it("marks the run's saved token count when it is an estimate", async () => {
+    render(<ExecutionDrawer row={{ ...row, token_count: 11, token_count_estimated: true }} client={clientReturning(async () => jsonResponse(inspection))} onClose={jest.fn()} />);
+    fireEvent.click(screen.getByText('Telemetry'));
+    expect(screen.getByTestId('telemetry-tokens')).toHaveTextContent(/^~11 tokens$/);
   });
 });

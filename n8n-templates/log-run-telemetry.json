@@ -14,6 +14,7 @@
             { "name": "error_message" },
             { "name": "duration_ms", "type": "number" },
             { "name": "token_count", "type": "number" },
+            { "name": "token_count_estimated", "type": "boolean" },
             { "name": "metadata_json", "type": "object" }
           ]
         }
@@ -39,7 +40,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ workflow_id: $json.workflow_id, workflow_name: $json.workflow_name, execution_id: $json.execution_id, status: $json.status || 'success', outcome_tag: $json.outcome_tag || undefined, failed_node: $json.failed_node || undefined, error_message: $json.error_message || undefined, duration_ms: $json.duration_ms ?? undefined, token_count: $json.token_count ?? undefined, metadata_json: $json.metadata_json ?? undefined, finished_at: $now.toMillis() }) }}",
+        "jsonBody": "={{ JSON.stringify({ workflow_id: $json.workflow_id, workflow_name: $json.workflow_name, execution_id: $json.execution_id, status: $json.status || 'success', outcome_tag: $json.outcome_tag || undefined, failed_node: $json.failed_node || undefined, error_message: $json.error_message || undefined, duration_ms: $json.duration_ms ?? undefined, token_count: $json.token_count ?? undefined, token_count_estimated: $json.token_count_estimated ?? undefined, metadata_json: $json.metadata_json ?? undefined, finished_at: $now.toMillis() }) }}",
         "options": {
           "timeout": 5000
         }
@@ -57,7 +58,7 @@
     },
     {
       "parameters": {
-        "content": "## Log Run Telemetry\nCall this at the **end** of any workflow with an *Execute Sub-workflow* node (mode: **Run once with all items** or once per item, wait for completion off is fine).\n\nMap the inputs from the **calling** workflow:\n- `workflow_id` → `{{ $workflow.id }}`\n- `workflow_name` → `{{ $workflow.name }}`\n- `execution_id` → `{{ $execution.id }}`\n- `outcome_tag` → e.g. `ok`, `fallback_triggered`, `high_tokens`\n- `token_count` → e.g. `{{ $('OpenAI').item.json.usage.total_tokens }}`\n- `metadata_json` → any small object (≤ 64 KB)\n\nLeave `outcome_tag` empty to let the sidecar derive it (`error`, `high_tokens` above HIGH_TOKEN_THRESHOLD, else `ok`).",
+        "content": "## Log Run Telemetry\nCall this at the **end** of any workflow with an *Execute Sub-workflow* node (mode: **Run once with all items** or once per item, wait for completion off is fine).\n\nMap the inputs from the **calling** workflow:\n- `workflow_id` → `{{ $workflow.id }}`\n- `workflow_name` → `{{ $workflow.name }}`\n- `execution_id` → `{{ $execution.id }}`\n- `outcome_tag` → e.g. `ok`, `fallback_triggered`, `high_tokens`\n- `token_count` → e.g. `{{ $('OpenAI').item.json.usage.total_tokens }}`\n- `token_count_estimated` → `true` when the count is n8n's estimate (`tokenUsageEstimate`); leave empty to let the sidecar work it out\n- `metadata_json` → any small object (≤ 64 KB)\n\nLeave `outcome_tag` empty to let the sidecar derive it (`error`, `high_tokens` above HIGH_TOKEN_THRESHOLD, else `ok`).",
         "height": 400,
         "width": 480
       },

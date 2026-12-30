@@ -1,3 +1,6 @@
+import { DEFAULT_CORRELATION_ID_PATHS, parseCorrelationPaths } from './correlation.js';
+import { parseResultWorkflows, type ResultWorkflow } from './emptyResult.js';
+
 export interface Config {
   port: number;
   host: string;
@@ -31,6 +34,24 @@ export interface Config {
   captureWebhookData: boolean;
   /** Larger webhook bodies keep only a preview. */
   webhookMaxBodyBytes: number;
+  /** Where to find a run's correlation id in its webhook request (CORRELATION_ID_PATHS), first match wins. */
+  correlationIdPaths: string[][];
+  /** Check successful runs for empty AI answers and empty final results (EMPTY_RESULT_CHECK, on by default). */
+  emptyResultCheck: boolean;
+  /** Count each run's tokens from its execution data when the workflow sends none (TOKEN_COUNT_CHECK, default on). */
+  tokenCountCheck: boolean;
+  /** Read each finished run's data once for the time it spent waiting (WAIT_TIME_CHECK, default on). */
+  waitTimeCheck: boolean;
+  /** Keep daily totals per workflow this many days (DAILY_TOTALS_RETENTION_DAYS, default 365). */
+  dailyTotalsRetentionDays: number;
+  /** Workflows whose final result is checked (EMPTY_RESULT_WORKFLOWS: "Workflow name or id[=Result node], ..."). */
+  emptyResultWorkflows: ResultWorkflow[];
+  /** Extra telemetry or error workflows, by id or name (TELEMETRY_WORKFLOWS); the templates are recognised without it. */
+  telemetryWorkflows: string[];
+  /** Look for finished runs that never reported this often (MISSED_RUN_POLL_SECONDS, 0 disables). */
+  missedRunPollMs: number;
+  /** How far back the first poll after startup looks (MISSED_RUN_LOOKBACK_HOURS). */
+  missedRunLookbackMs: number;
   logLevel: string;
 }
 
@@ -67,6 +88,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     enrichMaxAttempts: int(env.ENRICH_MAX_ATTEMPTS, 4),
     captureWebhookData: !/^(0|false|no|off)$/i.test(env.CAPTURE_WEBHOOK_DATA ?? ''),
     webhookMaxBodyBytes: int(env.WEBHOOK_MAX_BODY_BYTES, 262_144),
+    // set CORRELATION_ID_PATHS= (empty) to read no correlation id from webhook requests
+    correlationIdPaths: parseCorrelationPaths(env.CORRELATION_ID_PATHS ?? DEFAULT_CORRELATION_ID_PATHS),
+    emptyResultCheck: !/^(0|false|no|off)$/i.test(env.EMPTY_RESULT_CHECK ?? ''),
+    tokenCountCheck: !/^(0|false|no|off)$/i.test(env.TOKEN_COUNT_CHECK ?? ''),
+    waitTimeCheck: !/^(0|false|no|off)$/i.test(env.WAIT_TIME_CHECK ?? ''),
+    dailyTotalsRetentionDays: Math.max(1, int(env.DAILY_TOTALS_RETENTION_DAYS, 365)),
+    emptyResultWorkflows: parseResultWorkflows(env.EMPTY_RESULT_WORKFLOWS),
+    telemetryWorkflows: (env.TELEMETRY_WORKFLOWS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    missedRunPollMs: Math.max(0, int(env.MISSED_RUN_POLL_SECONDS, 300)) * 1000,
+    missedRunLookbackMs: Math.max(1, int(env.MISSED_RUN_LOOKBACK_HOURS, 24)) * 3_600_000,
     logLevel: env.LOG_LEVEL ?? 'info',
   };
 }

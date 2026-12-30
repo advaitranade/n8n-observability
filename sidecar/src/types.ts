@@ -3,6 +3,14 @@ export type ExecutionStatus = (typeof STATUSES)[number];
 
 export type EventSource = 'error' | 'run' | 'enrich';
 
+/** workflow: the outcome tag was sent by the workflow; derived: the sidecar chose it (ok, error, high_tokens, empty_result). */
+export type TagSource = 'workflow' | 'derived';
+
+export type TokenCountSource = 'workflow' | 'derived' | 'none';
+
+export type { EmptyFinding } from './emptyResult.js';
+import type { EmptyFinding } from './emptyResult.js';
+
 /** A normalized telemetry event, ready to be upserted. */
 export interface TelemetryEvent {
   source: EventSource;
@@ -11,15 +19,23 @@ export interface TelemetryEvent {
   workflow_name: string | null;
   status: ExecutionStatus;
   outcome_tag: string | null;
+  /** Who chose outcome_tag; null when there is none. */
+  outcome_tag_source: TagSource | null;
   failed_node: string | null;
   error_message: string | null;
+  /** n8n's longer explanation of the error (e.g. "The model `x` has been deprecated"), when it differs from the message. */
+  error_description: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
   token_count: number | null;
+  /** True when token_count comes from n8n's estimates rather than the provider's usage; null when not known. */
+  token_count_estimated: boolean | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
+  /** Business key of the run (order id…), supplied on ingest. */
+  correlation_id: string | null;
   metadata_json: string | null;
   started_at: number | null;
   finished_at: number | null;
@@ -35,15 +51,36 @@ export interface ExecutionRow {
   workflow_name: string | null;
   status: ExecutionStatus;
   outcome_tag: string | null;
+  /** workflow (sent by the workflow) or derived (chosen by the sidecar); a derived tag can be replaced, a sent one is kept. */
+  outcome_tag_source: TagSource | null;
   failed_node: string | null;
   error_message: string | null;
+  /** n8n's longer explanation of the error (e.g. "The model `x` has been deprecated"), when it differs from the message. */
+  error_description: string | null;
   error_stack: string | null;
   error_signature: string | null;
   duration_ms: number | null;
   token_count: number | null;
+  /** True when token_count comes from n8n's estimates rather than the provider's usage; null when not known. */
+  token_count_estimated: boolean | null;
+  /**
+   * workflow: token_count was sent by the workflow (never replaced by the sidecar); derived: counted by the sidecar
+   * from the execution data; none: the sidecar read the data and found no AI usage; null: not looked at yet.
+   */
+  token_count_source: TokenCountSource | null;
+  /** Time spent waiting (Wait nodes, forms, approvals) within duration_ms; null until the run's data was read. */
+  wait_ms: number | null;
+  /** When the sidecar read the run's execution data from n8n (null: not yet). */
+  data_read_at: number | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
+  /** Business key of the run (order id…) shared by every run for the same item. */
+  correlation_id: string | null;
+  /** ingest (sent with the event), retry (inherited from the original run) or webhook (read from the request). */
+  correlation_source: 'ingest' | 'retry' | 'webhook' | null;
+  /** Empty steps found when the sidecar read the successful run ([] when none), null when it was not checked. */
+  empty_result: EmptyFinding[] | null;
   metadata: unknown;
   has_error_event: boolean;
   has_run_event: boolean;
@@ -65,6 +102,10 @@ export interface ExecutionFilters {
   failed_node?: string | null;
   /** Affected item key from GET /api/stats error_groups[].top_items[].item (exact match). */
   error_item?: string;
+  /** Exact correlation id. */
+  correlation_id?: string;
+  /** Only runs with an empty result (empty steps found, or tagged empty_result). */
+  empty_result?: boolean;
   q?: string;
   limit: number;
   offset: number;
@@ -72,6 +113,8 @@ export interface ExecutionFilters {
 
 export interface Stats {
   total: number;
+  /** Runs with an empty result: empty steps found, or tagged empty_result by the workflow. */
+  empty_result_count: number;
   by_status: Array<{ status: string; count: number }>;
   by_outcome: Array<{ outcome_tag: string; count: number }>;
   workflows: Array<{
@@ -80,7 +123,11 @@ export interface Stats {
     count: number;
     error_count: number;
     avg_duration_ms: number | null;
+    /** Average without time spent waiting. */
+    avg_active_duration_ms: number | null;
     total_tokens: number;
+    /** True when any run's token_count in total_tokens is an estimate. */
+    total_tokens_estimated: boolean;
   }>;
   error_groups: Array<{
     error_signature: string;
@@ -93,17 +140,52 @@ export interface Stats {
     last_seen: number;
     /** Most failures of this group within one clock minute. */
     peak_per_minute: number;
-    /** Distinct items named in the error messages (see errorItem); null when no message names one. */
+    /** Distinct items: the correlation id of each run, else the item named in its error message (see errorItem); null when there is none. */
     distinct_items: number | null;
     /** Up to 5 most affected items, most failures first. */
-    top_items: Array<{ item: string; count: number }>;
-    /** Failures whose message names no item. */
+    top_items: Array<{ item: string; count: number; kind: 'correlation' | 'message' }>;
+    /** Failures with neither a correlation id nor an item in the message. */
     unidentified_count: number;
     /** True when the group had too many distinct messages to read them all; item figures are then a lower bound. */
     items_sampled: boolean;
   }>;
   total_tokens: number;
+  /** Runs with a token_count; 0 means there is no token total to show. */
+  token_count_runs: number;
+  /** True when any run's token_count in total_tokens is an n8n estimate. */
+  total_tokens_estimated: boolean;
+  /** Average run time including waiting (as n8n Insights shows it). */
   avg_duration_ms: number | null;
+  /** Average run time without time spent waiting (Wait nodes, forms, approvals). */
+  avg_active_duration_ms: number | null;
+  /** Runs with a duration whose waiting time is not known yet (their data was not read): counted as not waiting. */
+  wait_unknown_runs: number;
+  /** Runs that spent time waiting. */
+  waiting_runs: number;
+  /** Runs in the range left out of every figure above (manual test runs, sub-workflow runs); null with all_runs. */
+  not_counted: { manual: number; sub_workflow: number } | null;
+}
+
+/** One workflow's totals for one UTC day (counted like n8n Insights). */
+export interface DailyTotal {
+  /** YYYY-MM-DD (UTC). */
+  day: string;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  runs: number;
+  failures: number;
+  empty_results: number;
+  /** Runs with a known duration (averages divide by this). */
+  duration_runs: number;
+  total_duration_ms: number;
+  /** Time spent waiting within total_duration_ms. */
+  total_wait_ms: number;
+  avg_duration_ms: number | null;
+  avg_active_duration_ms: number | null;
+  tokens: number;
+  tokens_estimated: boolean;
+  /** detail: computed from the detailed rows; daily: saved daily totals (the detailed rows were pruned). */
+  source: 'detail' | 'daily';
 }
 
 /** Incoming webhook request that started an execution, captured for re-testing after n8n prunes it. */
@@ -123,6 +205,8 @@ export interface WebhookPayload {
   binary: unknown;
   /** True when the body was too large and only a preview was kept. */
   truncated: boolean;
+  /** Correlation id read from the request (CORRELATION_ID_PATHS). */
+  correlation_id?: string | null;
   /** Execution start time (ms); used for retention, same as the summary rows. */
   ts: number;
   captured_at: number;

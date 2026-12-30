@@ -7,6 +7,7 @@ export const row: ExecutionRow = {
   workflow_name: 'Support Bot',
   status: 'error',
   outcome_tag: 'error',
+  outcome_tag_source: 'derived',
   failed_node: 'Format Reply',
   error_message: "Cannot read properties of undefined (reading 'text')",
   error_stack: 'TypeError: at Format Reply',
@@ -16,6 +17,9 @@ export const row: ExecutionRow = {
   mode: 'webhook',
   execution_url: null,
   retry_of: null,
+  correlation_id: 'ORD-1',
+  correlation_source: 'webhook',
+  empty_result: null,
   metadata: { customer: 'acme' },
   has_error_event: true,
   has_run_event: true,
@@ -31,6 +35,9 @@ export const okRow: ExecutionRow = {
   execution_id: '1043',
   status: 'success',
   outcome_tag: 'fallback_triggered',
+  outcome_tag_source: 'workflow',
+  // the AI step answered nothing, but the workflow sent its own tag
+  empty_result: [{ node: 'AI Agent', check: 'ai', reason: 'blank answer' }],
   failed_node: null,
   error_message: null,
   error_signature: null,
@@ -41,6 +48,7 @@ export const okRow: ExecutionRow = {
 
 export const stats: Stats = {
   total: 2,
+  empty_result_count: 1,
   total_tokens: 64,
   avg_duration_ms: 1700,
   by_status: [

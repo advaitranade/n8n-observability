@@ -30,7 +30,7 @@ export function outcomeColor(tag: string | null | undefined): BadgeColor {
   if (tag === 'error') {
     return 'red';
   }
-  if (tag.includes('fallback') || tag.includes('retry')) {
+  if (tag.includes('fallback') || tag.includes('retry') || tag.includes('empty')) {
     return 'orange';
   }
   if (tag.includes('token') || tag.includes('cost')) {
@@ -68,6 +68,19 @@ export function formatTimestamp(ms: number | null | undefined): string {
   const d = new Date(ms);
   const pad = (v: number) => String(v).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Short local time for table cells: "Dec 30, 12:25" (24-hour). The year is added when it is not the current one. */
+export function formatShortTime(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) {
+    return '–';
+  }
+  const d = new Date(ms);
+  const pad = (v: number) => String(v).padStart(2, '0');
+  const year = d.getFullYear() !== new Date(now).getFullYear() ? ` ${d.getFullYear()}` : '';
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}${year}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 /** "@n8n/n8n-nodes-langchain.lmChatOpenAi" -> "lmChatOpenAi" */
@@ -123,7 +136,7 @@ export function replayableRequest(p: WebhookPayload) {
   return { method: p.method, url: p.webhook_url, headers: p.headers, query: p.query, params: p.params, body: p.body };
 }
 
-const plural = (n: number, one: string, many: string) => `${formatNumber(n)} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many: string) => `${formatNumber(n)} ${n === 1 ? one : many}`;
 
 /**
  * "20 failures · 1 item" (one item failing repeatedly) or "20 failures · 20 items · peak 20/min" (many at once).
