@@ -282,6 +282,12 @@ export interface Comparison {
   calls_done: number;
   created_at: number;
   finished_at: number | null;
+  /** The optional AI judge: running, done or interrupted, with the model and progress. */
+  judge_status: 'running' | 'done' | 'interrupted' | null;
+  judge_provider: string | null;
+  judge_model: string | null;
+  judge_planned: number;
+  judge_done: number;
 }
 
 export type ReviewInput = Pick<Review, 'execution_id' | 'node_name' | 'run_index' | 'verdict' | 'corrected_answer' | 'note' | 'prompt' | 'answer' | 'model'>;

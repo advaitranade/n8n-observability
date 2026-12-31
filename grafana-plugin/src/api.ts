@@ -1,7 +1,10 @@
 import type {
+  BlindItems,
   Comparison,
   ComparisonCase,
   ComparisonPlan,
+  ComparisonScore,
+  JudgePlan,
   ComparisonVariant,
   ExecutionList,
   ExecutionQuery,
@@ -218,6 +221,31 @@ export class SidecarClient {
 
   comparison(id: string, signal?: AbortSignal): Promise<Comparison> {
     return this.get(`/api/comparisons/${encodeURIComponent(id)}`, signal);
+  }
+
+  score(id: string, signal?: AbortSignal): Promise<ComparisonScore> {
+    return this.get(`/api/comparisons/${encodeURIComponent(id)}/score`, signal);
+  }
+
+  blind(id: string, signal?: AbortSignal): Promise<BlindItems> {
+    return this.get(`/api/comparisons/${encodeURIComponent(id)}/blind`, signal);
+  }
+
+  async rateBlind(id: string, token: string, rating: 'good' | 'bad' | null): Promise<void> {
+    await this.request('PUT', `/api/comparisons/${encodeURIComponent(id)}/blind`, { token, rating });
+  }
+
+  /** How many model calls the AI judge would make. Calls nothing. */
+  planJudge(id: string, provider: string, model: string): Promise<JudgePlan> {
+    return this.request('POST', `/api/comparisons/${encodeURIComponent(id)}/judge/plan`, { provider, model });
+  }
+
+  async startJudge(id: string, provider: string, model: string, confirmCalls: number): Promise<void> {
+    await this.request('POST', `/api/comparisons/${encodeURIComponent(id)}/judge`, {
+      provider,
+      model,
+      confirm_calls: confirmCalls,
+    });
   }
 
   async deleteComparison(id: string): Promise<void> {

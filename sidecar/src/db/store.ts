@@ -2,6 +2,7 @@ import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths 
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import { maskText } from '../privacy.js';
+import type { Rating } from '../score.js';
 import { randomUUID } from 'node:crypto';
 import type { AlertKind, Comparison, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Replay, ReplayInput, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
 
@@ -84,13 +85,18 @@ export interface Store {
   replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]>;
   /** Every review, newest first (the answers a comparison can be made of). */
   allReviews(opts?: { limit?: number; verdict?: 'good' | 'bad' }): Promise<Review[]>;
-  saveComparison(c: Omit<Comparison, 'id' | 'created_at' | 'finished_at' | 'calls_done' | 'status'>): Promise<Comparison>;
+  saveComparison(c: Pick<Comparison, 'name' | 'cases' | 'variants' | 'calls_planned'>): Promise<Comparison>;
   comparisonProgress(id: string, update: { calls_done: number; status?: Comparison['status'] }): Promise<void>;
   comparisons(limit?: number): Promise<Comparison[]>;
   comparison(id: string): Promise<Comparison | null>;
   comparisonReplays(id: string): Promise<Replay[]>;
   /** Deletes a comparison and its replays. False when there is none. */
   deleteComparison(id: string): Promise<boolean>;
+  /** Blind ratings (rater me) and AI judge verdicts (rater ai) of a comparison's answers. */
+  ratings(comparisonId: string): Promise<Rating[]>;
+  saveRating(r: Omit<Rating, 'created_at'>): Promise<void>;
+  deleteRating(comparisonId: string, target: string, rater: Rating['rater']): Promise<void>;
+  judgeProgress(id: string, update: { status: 'running' | 'done' | 'interrupted'; done: number; planned?: number; provider?: string; model?: string }): Promise<void>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
   dueAlerts(now?: number): Promise<DueAlert[]>;
@@ -319,6 +325,22 @@ function ddl(dialect: Dialect): string[] {
       calls_done INTEGER NOT NULL DEFAULT 0,
       created_at BIGINT NOT NULL,
       finished_at BIGINT
+    )`,
+    // Your blind ratings (rater 'me': good or bad) and the AI judge's verdicts (rater 'ai') of a comparison's answers.
+    // target: a replay id, or 'original:' and the AI step for the original answer.
+    `CREATE TABLE IF NOT EXISTS comparison_ratings (
+      comparison_id TEXT NOT NULL,
+      target TEXT NOT NULL,
+      rater TEXT NOT NULL,
+      rating TEXT NOT NULL,
+      reason TEXT,
+      judge_provider TEXT,
+      judge_model TEXT,
+      input_tokens INTEGER,
+      output_tokens INTEGER,
+      duration_ms INTEGER,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (comparison_id, target, rater)
     )`,
     // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
     `CREATE TABLE IF NOT EXISTS error_group_state (
@@ -676,6 +698,11 @@ function comparisonRow(r: Record<string, unknown>): Comparison {
     calls_done: Number(r.calls_done),
     created_at: Number(r.created_at),
     finished_at: numOrNull(r.finished_at),
+    judge_status: r.judge_status === 'running' || r.judge_status === 'done' || r.judge_status === 'interrupted' ? r.judge_status : null,
+    judge_provider: strOrNull(r.judge_provider),
+    judge_model: strOrNull(r.judge_model),
+    judge_planned: Number(r.judge_planned ?? 0),
+    judge_done: Number(r.judge_done ?? 0),
   };
 }
 
@@ -718,6 +745,12 @@ export class SqlStore implements Store {
     await this.ensureColumn('replays', 'comparison_id', 'TEXT');
     await this.ensureColumn('replays', 'variant_index', 'INTEGER');
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_replays_comparison ON replays (comparison_id, variant_index)');
+    await this.ensureColumn('comparisons', 'judge_status', 'TEXT');
+    await this.ensureColumn('comparisons', 'judge_provider', 'TEXT');
+    await this.ensureColumn('comparisons', 'judge_model', 'TEXT');
+    await this.ensureColumn('comparisons', 'judge_planned', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('comparisons', 'judge_done', 'INTEGER NOT NULL DEFAULT 0');
+    await this.db.query("UPDATE comparisons SET judge_status = 'interrupted' WHERE judge_status = 'running'");
     // a comparison left running by a sidecar that stopped will not finish
     await this.db.query("UPDATE comparisons SET status = 'interrupted', finished_at = ? WHERE status = 'running'", [Date.now()]);
     // counts stored before the sidecar counted tokens itself were all sent by a workflow
@@ -1520,6 +1553,7 @@ export class SqlStore implements Store {
     // replays and comparisons follow the same retention, by when they were made
     await this.db.query('DELETE FROM replays WHERE created_at < ?', [olderThanTs]);
     await this.db.query("DELETE FROM comparisons WHERE created_at < ? AND status <> 'running'", [olderThanTs]);
+    await this.db.query('DELETE FROM comparison_ratings WHERE NOT EXISTS (SELECT 1 FROM comparisons c WHERE c.id = comparison_ratings.comparison_id)');
     return rows.length;
   }
 
@@ -1664,9 +1698,22 @@ export class SqlStore implements Store {
       .slice(0, limit);
   }
 
-  async saveComparison(c: Omit<Comparison, 'id' | 'created_at' | 'finished_at' | 'calls_done' | 'status'>): Promise<Comparison> {
+  async saveComparison(c: Pick<Comparison, 'name' | 'cases' | 'variants' | 'calls_planned'>): Promise<Comparison> {
     const variants = c.variants.map((v) => ({ ...v, system_prompt: maskText(v.system_prompt, this.maskFields) }));
-    const saved: Comparison = { ...c, variants, id: randomUUID(), status: 'running', calls_done: 0, created_at: Date.now(), finished_at: null };
+    const saved: Comparison = {
+      ...c,
+      variants,
+      id: randomUUID(),
+      status: 'running',
+      calls_done: 0,
+      created_at: Date.now(),
+      finished_at: null,
+      judge_status: null,
+      judge_provider: null,
+      judge_model: null,
+      judge_planned: 0,
+      judge_done: 0,
+    };
     await this.db.query(
       'INSERT INTO comparisons (id, name, status, cases_json, variants_json, calls_planned, calls_done, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [saved.id, saved.name, saved.status, JSON.stringify(saved.cases), JSON.stringify(variants), saved.calls_planned, 0, saved.created_at, null]
@@ -1700,7 +1747,55 @@ export class SqlStore implements Store {
   async deleteComparison(id: string): Promise<boolean> {
     const rows = await this.db.query('DELETE FROM comparisons WHERE id = ? RETURNING id', [id]);
     await this.db.query('DELETE FROM replays WHERE comparison_id = ?', [id]);
+    await this.db.query('DELETE FROM comparison_ratings WHERE comparison_id = ?', [id]);
     return rows.length > 0;
+  }
+
+  async ratings(comparisonId: string): Promise<Rating[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM comparison_ratings WHERE comparison_id = ?', [comparisonId]);
+    return rows.map((r) => ({
+      comparison_id: String(r.comparison_id),
+      target: String(r.target),
+      rater: r.rater === 'ai' ? 'ai' : 'me',
+      rating: String(r.rating),
+      reason: strOrNull(r.reason),
+      judge_provider: strOrNull(r.judge_provider),
+      judge_model: strOrNull(r.judge_model),
+      input_tokens: numOrNull(r.input_tokens),
+      output_tokens: numOrNull(r.output_tokens),
+      duration_ms: numOrNull(r.duration_ms),
+      created_at: Number(r.created_at),
+    }));
+  }
+
+  async saveRating(r: Omit<Rating, 'created_at'>): Promise<void> {
+    await this.db.query(
+      `INSERT INTO comparison_ratings (comparison_id, target, rater, rating, reason, judge_provider, judge_model, input_tokens, output_tokens, duration_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (comparison_id, target, rater) DO UPDATE SET rating = excluded.rating, reason = excluded.reason,
+         judge_provider = excluded.judge_provider, judge_model = excluded.judge_model, input_tokens = excluded.input_tokens,
+         output_tokens = excluded.output_tokens, duration_ms = excluded.duration_ms, created_at = excluded.created_at`,
+      [r.comparison_id, r.target, r.rater, r.rating, maskText(r.reason, this.maskFields), r.judge_provider, r.judge_model, r.input_tokens, r.output_tokens, r.duration_ms, Date.now()]
+    );
+  }
+
+  async deleteRating(comparisonId: string, target: string, rater: Rating['rater']): Promise<void> {
+    await this.db.query('DELETE FROM comparison_ratings WHERE comparison_id = ? AND target = ? AND rater = ?', [comparisonId, target, rater]);
+  }
+
+  async judgeProgress(id: string, u: { status: 'running' | 'done' | 'interrupted'; done: number; planned?: number; provider?: string; model?: string }): Promise<void> {
+    if (u.planned !== undefined) {
+      await this.db.query('UPDATE comparisons SET judge_status = ?, judge_done = ?, judge_planned = ?, judge_provider = ?, judge_model = ? WHERE id = ?', [
+        u.status,
+        u.done,
+        u.planned,
+        u.provider ?? null,
+        u.model ?? null,
+        id,
+      ]);
+    } else {
+      await this.db.query('UPDATE comparisons SET judge_status = ?, judge_done = ? WHERE id = ?', [u.status, u.done, id]);
+    }
   }
 
   async replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]> {

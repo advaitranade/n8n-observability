@@ -90,7 +90,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   When runs carry a **correlation id** (see below), items are counted by it instead, and the message is only the fallback for runs without one. Correlation ids show with a link icon; clicking one lists the group's runs with that id.
   Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
-- **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors (see *Compare*)
+- **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors, then a **score** against your own reviews (see *Compare* and *Score*)
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
@@ -129,6 +129,10 @@ Panel options: *Default view* can also be *Compare*. *Sidecar URL* (the dashboar
 | `POST` | `/api/comparisons` | The same body plus `name` and `confirm_calls`, which must equal the number of calls. `409` when it doesn't, when the calls are over `REPLAY_MAX_CALLS`, or while replay is off. Starts the calls in the background (`202`) |
 | `GET` | `/api/comparisons` | Saved comparisons, newest first, with `status` (`running`, `done`, `interrupted`) and `calls_done` / `calls_planned` |
 | `GET` / `DELETE` | `/api/comparisons/:id` | One comparison with its `replays` (one per case and `variant_index`); delete removes it and its replays |
+| `GET` | `/api/comparisons/:id/score` | Each variant's `exact`, `blind` and `judge` tallies (`hits` of `n` examples), the reference set (`references`), `best` per method (null on a tie or with no examples) and the judge's progress |
+| `GET` / `PUT` | `/api/comparisons/:id/blind` | The answers to rate blind, shuffled under opaque `token`s with no model names; `PUT` `{token, rating: "good"|"bad"|null}` saves or removes your rating |
+| `POST` | `/api/comparisons/:id/judge/plan` | `provider`, `model`. Calls nothing: returns `calls` (answers with a reference × their variant answers), `max_calls`, `without_reference` |
+| `POST` | `/api/comparisons/:id/judge` | The same plus `confirm_calls`, which must equal the count. Runs the AI judge in the background (`202`); its verdicts are stored apart from your ratings |
 | `GET` | `/api/error-groups/state` | Every error group's `status` (`open`/`fixed`), `fixed_at`, first and last seen, and alert state; `alerts` says whether alerts are on |
 | `PUT` | `/api/error-groups/state` | `error_signature`, `failed_node`, `fixed` (true: mark fixed; false: open again, no alert) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
@@ -167,6 +171,15 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
 - **Calls are counted and confirmed first.** *Run comparison…* asks the sidecar for a plan, which calls nothing, and shows *answers × variants = N model calls (limit L)*. It also says which answers have no prompt any more (they make no call) and which come from a review's masked copy. Nothing runs until you confirm, and the sidecar refuses to start unless the confirmed number matches its own count and is within `REPLAY_MAX_CALLS` (20).
 - **Results**: one row per answer, the original answer first, then each variant's answer with its input and output tokens, time and error, and totals per variant. The calls run two at a time in the sidecar, and the view fills in as they finish.
 - **Saved**: each comparison is saved with its replays (prompts and answers masked) and listed under *Saved comparisons*, where it can be opened or deleted. One left running when the sidecar stopped is marked `interrupted`. Comparisons follow `RETENTION_DAYS`, and they are never counted as runs.
+
+**Score.** Under a finished comparison, the **Score** box says which variant does better, scored against your own reviews, and every result says how many examples it rests on. Fewer than 5 examples get a warning to treat the result as a hint.
+
+- **Reference set**: for each answer in the comparison, its corrected answer if you wrote one, otherwise the answer itself if you marked it 👍. An answer marked 👎 without a correction, or not reviewed, has no reference; the box says how many.
+- **Exact match**: a variant's answer matches when it is the same text as the reference, ignoring case, spacing, surrounding quotes and a final period. A failed call counts as a miss. Strict on purpose: it suits short answers (a category, a number, yes/no).
+- **Your blind rating**: *Rate blind* shows every answer of each case (each variant's, and the original) shuffled as *Answer 1, 2, 3…*, with no model names. The browser only gets opaque ids, so it can't tell which answer is which. Mark each 👍 or 👎; the score counts your 👍 per variant. The order stays the same when you come back.
+- **AI judge (optional)**: a model you pick compares each variant's answer with your reference and replies PASS or FAIL with one sentence. It is never told which model wrote an answer. It is labelled **AI opinion** everywhere and kept apart from your own ratings. It costs one model call per answer with a reference, goes through the same Telescope Replay webhook, and is confirmed and limited like a comparison (`REPLAY_MAX_CALLS`). A reply that starts with neither word counts as *unclear*, not as a pass or a fail.
+
+The judge and your ratings see the saved, masked copies of the answers. Ratings are deleted with their comparison.
 
 **Alerts.** Set `ALERT_WEBHOOK_URL` to an n8n webhook (import `n8n-templates/error-group-alert.json`) and the sidecar POSTs to it once when an error group first appears (`error_group.new`), and once when a group marked fixed fails again (`error_group.returned`). Repeats of an open group never alert. Groups that exist when alerts are first turned on, or when the grouping rules change, are recorded as open without alerts. A failure that happened before the group was marked fixed, but was reported late, doesn't reopen it. Each alert waits `ALERT_DELAY_MS` (60 s) before it's sent. If in that time the failure moved to another group (its description arrived later) or turned out to be a manual or sub-workflow run, the alert is dropped. Pending alerts are stored in the database, so a restart doesn't lose them. A failed delivery is retried after 1, 2, 4 and 8 minutes, then given up. The body:
 
@@ -296,7 +309,7 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 
 **n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
 
-**Replay and Compare.** On startup the sidecar adds the `replays` and `comparisons` tables; nothing existing changes.
+**Replay, Compare and Score.** On startup the sidecar adds the `replays`, `comparisons` and `comparison_ratings` tables; nothing existing changes.
 
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 

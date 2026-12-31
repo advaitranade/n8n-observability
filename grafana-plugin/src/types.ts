@@ -289,6 +289,60 @@ export interface ComparisonPlan {
   variants: Array<Required<ComparisonVariant>>;
 }
 
+export interface Tally {
+  hits: number;
+  /** Examples the score rests on. */
+  n: number;
+}
+
+/** A comparison scored against your reviews (GET /api/comparisons/:id/score). */
+export interface ComparisonScore {
+  cases: number;
+  references: { total: number; corrected: number; good: number; without: number };
+  variants: Array<{
+    index: number;
+    label: string;
+    provider: string;
+    model: string;
+    own_system_prompt: boolean;
+    exact: Tally;
+    blind: Tally;
+    judge: Tally & { unclear: number; errors: number };
+  }>;
+  original: { blind: Tally };
+  best: { exact: string | null; blind: string | null; judge: string | null };
+  blind: { to_rate: number; rated: number };
+  judge: {
+    status: 'running' | 'done' | 'interrupted' | null;
+    provider: string | null;
+    model: string | null;
+    planned: number;
+    done: number;
+  };
+  few_examples: number;
+}
+
+/** Answers to rate blind: shuffled, under opaque tokens, with no model names. */
+export interface BlindItems {
+  items: Array<{
+    case: ComparisonCase;
+    workflow_name: string | null;
+    prompt: string | null;
+    answers: Array<{ token: string; label: string; text: string; rating: 'good' | 'bad' | null }>;
+  }>;
+  to_rate: number;
+  rated: number;
+}
+
+export interface JudgePlan {
+  calls: number;
+  max_calls: number;
+  within_limit: boolean;
+  without_reference: number;
+  enabled: boolean;
+  reason: string | null;
+}
+
 export interface Comparison {
   id: string;
   name: string | null;

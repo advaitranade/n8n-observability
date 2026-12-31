@@ -17,6 +17,7 @@ import {
   useStyles2,
 } from '@grafana/ui';
 import type { SidecarClient } from '../api';
+import { ScoreBox } from './ScoreBox';
 import { formatDuration, formatNumber } from '../format';
 import type {
   Comparison,
@@ -389,6 +390,7 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
       )}
 
       {open && <CompareGrid comparison={open} styles={styles} />}
+      {open && open.status !== 'running' && <ScoreBox key={open.id} client={client} comparisonId={open.id} />}
 
       <h4 className={styles.h}>Saved comparisons</h4>
       {saved.length === 0 ? (

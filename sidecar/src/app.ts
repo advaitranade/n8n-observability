@@ -11,8 +11,9 @@ import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.j
 import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
 import { MAX_TRACE_BODY_BYTES, decodeTraceRequest } from './otlp.js';
 import { groupSpans, traceEvent, traceModeOf } from './traces.js';
-import type { Comparison, ComparisonCase, ComparisonVariant, ExecutionRow, Replay, TelemetryEvent } from './types.js';
+import type { Comparison, ComparisonCase, ComparisonVariant, ExecutionRow, Replay, Review, TelemetryEvent } from './types.js';
 import { HelperRunFilter, REPLAY_PATH, WorkflowCatalog, webhookPathOf } from './workflows.js';
+import { JUDGE_SYSTEM_PROMPT, blindTargets, blindToken, caseKey, judgeUserPrompt, judgeVerdict, referenceOf, scoreComparison, seededShuffle } from './score.js';
 import { REPLAY_PROVIDERS, callReplayWebhook, sourceFromInspection, sourceFromReview, type ReplayProvider, type ReplaySource } from './replay.js';
 
 export interface AppDeps {
@@ -157,6 +158,27 @@ const comparisonBodySchema = {
     variants: { type: 'array', minItems: 2, maxItems: 4, items: variantSchema },
     // the number of calls the user confirmed: must match, so nothing runs that was not shown
     confirm_calls: { type: 'integer', minimum: 0 },
+  },
+} as const;
+
+const judgeBodySchema = {
+  type: 'object',
+  required: ['provider', 'model'],
+  additionalProperties: false,
+  properties: {
+    provider: { type: 'string', enum: [...REPLAY_PROVIDERS] },
+    model: { type: 'string', minLength: 1, maxLength: 200 },
+    confirm_calls: { type: 'integer', minimum: 0 },
+  },
+} as const;
+
+const blindBodySchema = {
+  type: 'object',
+  required: ['token', 'rating'],
+  additionalProperties: false,
+  properties: {
+    token: { type: 'string', minLength: 1, maxLength: 64 },
+    rating: { anyOf: [{ type: 'string', enum: ['good', 'bad'] }, { type: 'null' }] },
   },
 } as const;
 
@@ -324,6 +346,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       replays: 'GET /api/executions/:executionId/replays?node_name=&run_index=',
       all_reviews: 'GET /api/reviews?verdict=&limit=',
       comparisons: 'POST /api/comparisons/plan, POST|GET /api/comparisons, GET|DELETE /api/comparisons/:id',
+      scores: 'GET /api/comparisons/:id/score, GET|PUT /api/comparisons/:id/blind, POST /api/comparisons/:id/judge[/plan]',
       error_group_state: 'GET|PUT /api/error-groups/state',
     },
   }));
@@ -920,6 +943,167 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         return reply.code(404).send({ error: 'not_found', message: 'No such comparison' });
       }
       return { ...cmp, replays: await store.comparisonReplays(id) };
+    });
+
+    // ------------------------------------------------------------ scores: your reviews are the reference set
+    const loadComparison = async (id: string, reply: FastifyReply) => {
+      const cmp = await store.comparison(id);
+      if (!cmp) {
+        reply.code(404).send({ error: 'not_found', message: 'No such comparison' });
+        return null;
+      }
+      return { cmp, replays: await store.comparisonReplays(id) };
+    };
+    const reviewsOf = async (cmp: Comparison): Promise<Review[]> => {
+      const out: Review[] = [];
+      for (const id of new Set(cmp.cases.map((c) => c.execution_id))) {
+        out.push(...(await store.reviews(id)));
+      }
+      return out;
+    };
+
+    api.get('/api/comparisons/:id/score', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const loaded = await loadComparison(id, reply);
+      if (!loaded) {
+        return reply;
+      }
+      return scoreComparison(loaded.cmp, loaded.replays, await reviewsOf(loaded.cmp), await store.ratings(id));
+    });
+
+    // Blind rating: the answers of each case shuffled, under opaque tokens; no model names, and no way to tell the original.
+    api.get('/api/comparisons/:id/blind', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const loaded = await loadComparison(id, reply);
+      if (!loaded) {
+        return reply;
+      }
+      const mine = new Map((await store.ratings(id)).filter((r) => r.rater === 'me').map((r) => [r.target, r.rating]));
+      const items = blindTargets(loaded.cmp, loaded.replays).map(({ case: c, targets }) => {
+        const any = loaded.replays.find((r) => caseKey(r) === caseKey(c));
+        return {
+          case: c,
+          workflow_name: any?.workflow_name ?? null,
+          prompt: any?.user_prompt ?? null,
+          answers: seededShuffle(targets, `${id}\u0000${caseKey(c)}`).map((t, i) => ({
+            token: blindToken(id, t.target),
+            label: `Answer ${i + 1}`,
+            text: t.text,
+            rating: mine.get(t.target) ?? null,
+          })),
+        };
+      });
+      const total = items.reduce((n, x) => n + x.answers.length, 0);
+      return { items, to_rate: total, rated: items.reduce((n, x) => n + x.answers.filter((a) => a.rating).length, 0) };
+    });
+
+    api.put('/api/comparisons/:id/blind', { schema: { body: blindBodySchema } }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const loaded = await loadComparison(id, reply);
+      if (!loaded) {
+        return reply;
+      }
+      const b = req.body as { token: string; rating: 'good' | 'bad' | null };
+      const target = blindTargets(loaded.cmp, loaded.replays)
+        .flatMap((x) => x.targets)
+        .find((t) => blindToken(id, t.target) === b.token)?.target;
+      if (!target) {
+        return reply.code(404).send({ error: 'not_found', message: 'No such answer in this comparison' });
+      }
+      if (b.rating === null) {
+        await store.deleteRating(id, target, 'me');
+      } else {
+        await store.saveRating({ comparison_id: id, target, rater: 'me', rating: b.rating, reason: null, judge_provider: null, judge_model: null, input_tokens: null, output_tokens: null, duration_ms: null });
+      }
+      return { ok: true };
+    });
+
+    /** The judge's calls: each variant answer of a case that has a reference (a failed call has nothing to judge). */
+    const judgeJobs = async (cmp: Comparison, replays: Replay[]) => {
+      const reviews = await reviewsOf(cmp);
+      const jobs: Array<{ replay: Replay; reference: string }> = [];
+      let withoutReference = 0;
+      for (const c of cmp.cases) {
+        const ref = referenceOf(reviews.find((r) => caseKey(r) === caseKey(c)));
+        if (!ref) {
+          withoutReference++;
+          continue;
+        }
+        for (const r of replays.filter((x) => caseKey(x) === caseKey(c) && x.error === null && x.answer !== null)) {
+          jobs.push({ replay: r, reference: ref.text });
+        }
+      }
+      return { jobs, withoutReference };
+    };
+
+    api.post('/api/comparisons/:id/judge/plan', { schema: { body: judgeBodySchema } }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const loaded = await loadComparison(id, reply);
+      if (!loaded) {
+        return reply;
+      }
+      const { jobs, withoutReference } = await judgeJobs(loaded.cmp, loaded.replays);
+      const reason = replayDisabledReason(config);
+      return { calls: jobs.length, max_calls: config.replayMaxCalls, within_limit: jobs.length <= config.replayMaxCalls, without_reference: withoutReference, enabled: reason === null, reason };
+    });
+
+    // The optional AI judge: a model's opinion of each answer against your reference. Costs money: confirmed count, limit.
+    api.post('/api/comparisons/:id/judge', { schema: { body: judgeBodySchema } }, async (req, reply) => {
+      const reason = replayDisabledReason(config);
+      if (reason !== null) {
+        return reply.code(409).send({ error: 'replay_off', message: reason });
+      }
+      const { id } = req.params as { id: string };
+      const loaded = await loadComparison(id, reply);
+      if (!loaded) {
+        return reply;
+      }
+      if (loaded.cmp.status === 'running' || loaded.cmp.judge_status === 'running') {
+        return reply.code(409).send({ error: 'running', message: 'Wait until the comparison and any judge run have finished' });
+      }
+      const b = req.body as { provider: ReplayProvider; model: string; confirm_calls?: number };
+      const { jobs } = await judgeJobs(loaded.cmp, loaded.replays);
+      if (jobs.length === 0) {
+        throw new ValidationError('Nothing to judge: no answer here has a reference (an answer you marked good, or a corrected answer)');
+      }
+      if (jobs.length > config.replayMaxCalls) {
+        return reply.code(409).send({ error: 'too_many_calls', message: `The judge would make ${jobs.length} model calls; the limit is ${config.replayMaxCalls} (REPLAY_MAX_CALLS).` });
+      }
+      if (b.confirm_calls !== jobs.length) {
+        return reply.code(409).send({ error: 'confirm_calls', message: `Confirm the number of model calls first: the judge makes ${jobs.length}.`, calls: jobs.length });
+      }
+      const model = b.model.trim();
+      await store.judgeProgress(id, { status: 'running', done: 0, planned: jobs.length, provider: b.provider, model });
+      void (async () => {
+        let done = 0;
+        const worker = async () => {
+          for (let job = jobs.shift(); job && !closing; job = jobs.shift()) {
+            const answer = await callReplayWebhook(
+              { url: config.replayWebhookUrl!, token: config.replayWebhookToken!, timeoutMs: config.replayTimeoutMs, fetchImpl: deps.replayFetch },
+              { provider: b.provider, model, system_prompt: JUDGE_SYSTEM_PROMPT, user_prompt: judgeUserPrompt(job.replay.user_prompt, job.reference, job.replay.answer!), max_output_tokens: 200 }
+            );
+            await store
+              .saveRating({
+                comparison_id: id,
+                target: job.replay.id,
+                rater: 'ai',
+                rating: answer.error ? 'error' : judgeVerdict(answer.answer),
+                reason: answer.error ?? answer.answer,
+                judge_provider: b.provider,
+                judge_model: model,
+                input_tokens: answer.input_tokens,
+                output_tokens: answer.output_tokens,
+                duration_ms: answer.duration_ms,
+              })
+              .catch((err) => app.log.warn({ err, comparison: id }, 'judge verdict not saved'));
+            done++;
+            await store.judgeProgress(id, { status: 'running', done }).catch(() => undefined);
+          }
+        };
+        await Promise.all([worker(), worker()]);
+        await store.judgeProgress(id, { status: closing && jobs.length > 0 ? 'interrupted' : 'done', done }).catch(() => undefined);
+      })();
+      return reply.code(202).send({ calls: jobs.length, status: 'running' });
     });
 
     api.delete('/api/comparisons/:id', async (req, reply) => {
