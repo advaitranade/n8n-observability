@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { postgresDriver, sqliteDriver, toPgPlaceholders } from '../src/db/index.js';
 import { SqlStore, type Driver } from '../src/db/store.js';
 import { normalizeErrorPayload, normalizeRunPayload } from '../src/normalize.js';
+import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths } from '../src/correlation.js';
 
 const PG_URL = process.env.TEST_DATABASE_URL;
 
@@ -410,6 +411,25 @@ for (const d of drivers) {
         expect(await onlyGroup('wf_redeliver')).toMatchObject({ count: 2, distinct_items: 1, top_items: [{ item: 'evt_77', count: 2, kind: 'correlation' }] });
         const runs = await store.list({ correlation_id: 'evt_77', limit: 10, offset: 0 });
         expect(runs.items.map((r) => r.execution_id).sort()).toEqual(['deliv_1', 'deliv_2']);
+      });
+
+      it('with the default paths, counts one order delivered 20 times with new header ids as 1 item, and 20 orders as 20', async () => {
+        const defaults = parseCorrelationPaths(DEFAULT_CORRELATION_ID_PATHS);
+        const deliver = async (wf: string, id: string, n: number, body: Record<string, unknown>) => {
+          await fail(wf, id, {}, t2 + n * 1000);
+          const headers = { 'x-correlation-id': `delivery-${n}` }; // new per delivery
+          const correlation_id = findCorrelationId({ headers, body }, defaults);
+          await store.savePayload({ ...payload(id, correlation_id), headers, body });
+        };
+        for (let n = 0; n < 20; n++) {
+          await deliver('wf_same_order', `same_${n}`, n, { order: { id: 'ORD-1001' } });
+          await deliver('wf_many_orders', `many_${n}`, n, { order_id: `ORD-${2000 + n}` });
+        }
+        await deliver('wf_header_only', 'hdr_1', 0, { event: 'ping' });
+
+        expect(await onlyGroup('wf_same_order')).toMatchObject({ count: 20, distinct_items: 1, top_items: [{ item: 'ORD-1001', count: 20, kind: 'correlation' }] });
+        expect(await onlyGroup('wf_many_orders')).toMatchObject({ count: 20, distinct_items: 20 });
+        expect(await store.getByExecutionId('hdr_1')).toMatchObject({ correlation_id: 'delivery-0', correlation_source: 'webhook' });
       });
 
       it('lets a retry inherit the id of the run it retries', async () => {

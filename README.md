@@ -156,7 +156,9 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
 
 1. `correlation_id` sent with `/ingest/error` or `/ingest/run`;
 2. for an n8n retry (`retry_of`), the id of the run it retries, also when that id is only known later;
-3. the first of `CORRELATION_ID_PATHS` found in the webhook request, for example `headers.x-correlation-id,body.order_id,body.id`. Header names are case-insensitive, and paths may go deeper (`body.order.id`, `body.items.0.sku`). The id is read from the raw request, before redaction, but a field that redaction would mask (passwords, tokens, API keys, auth headers, credential-looking values) is never used. So a redelivered webhook gets the same id as the first delivery.
+3. the first of `CORRELATION_ID_PATHS` found in the webhook request (default `body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id`). Header names are case-insensitive, and paths may go deeper (`body.order.id`, `body.items.0.sku`). The id is read from the raw request, before redaction, but a field that redaction would mask (passwords, tokens, API keys, auth headers, credential-looking values) is never used. A redelivered webhook gets the same id as the first delivery only if the field the id comes from is the same in both: the business id in the body, or a header the sender reuses on every retry.
+
+**Order matters: put the business id first.** The first path that holds a value wins, so list the id of the thing being processed (order, customer, ticket) before any id that is new for each delivery. Many senders put a fresh request or delivery id in a header (`X-Correlation-Id`, `X-Request-Id`) on every attempt. If that header came first, 20 deliveries of one failing order would count as 20 different items. Example for a shop whose webhook sends `{"order": {"id": "ORD-1001"}}` with a new `X-Correlation-Id` on each retry: `body.order_id,body.order.id,headers.x-correlation-id` reads `ORD-1001` every time, so the error group shows one order failing 20 times. The header is still used when a request has no order id. For a helpdesk, use something like `body.ticket.id,headers.x-correlation-id`.
 
 **Empty results.** A run can succeed and still return nothing. When enrichment reads a successful run (the same single `includeData=true` fetch as the webhook capture), the sidecar checks it:
 
@@ -193,7 +195,7 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `ENRICH_DELAY_MS` / `ENRICH_MAX_ATTEMPTS` | `20000` / `4` | `0` disables enrichment |
 | `CAPTURE_WEBHOOK_DATA` | `true` | Store the redacted webhook request of each recorded run (`false` disables it and the extra API call) |
 | `WEBHOOK_MAX_BODY_BYTES` | `262144` | Larger bodies keep only a 2 KB preview |
-| `CORRELATION_ID_PATHS` | `headers.x-correlation-id,body.correlation_id,body.order_id,body.id` | Where to read a run's correlation id in its webhook request, first match wins. Paths start with `headers`, `query`, `params` or `body`. Empty disables it. |
+| `CORRELATION_ID_PATHS` | `body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id` | Where to read a run's correlation id in its webhook request, first match wins. Paths start with `headers`, `query`, `params` or `body`. Empty disables it. |
 | `EMPTY_RESULT_CHECK` | `true` | Check successful runs for empty AI answers and empty final results (`false` disables it) |
 | `WAIT_TIME_CHECK` | `true` | Read each finished run's data once for the time it spent waiting, also for stored runs on startup (`false` disables it) |
 | `DAILY_TOTALS_RETENTION_DAYS` | `365` | Keep daily totals per workflow this long; they are saved when `RETENTION_DAYS` pruning deletes a day's detailed rows |

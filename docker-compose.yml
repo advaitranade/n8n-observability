@@ -90,7 +90,7 @@ services:
       MAX_ITEMS_PER_NODE: ${MAX_ITEMS_PER_NODE:-}
       CAPTURE_WEBHOOK_DATA: ${CAPTURE_WEBHOOK_DATA:-}
       WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
-      CORRELATION_ID_PATHS: ${CORRELATION_ID_PATHS-headers.x-correlation-id,body.correlation_id,body.order_id,body.id}
+      CORRELATION_ID_PATHS: ${CORRELATION_ID_PATHS-body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id}
       MASK_FIELDS: ${MASK_FIELDS:-}
       HIGH_TOKEN_THRESHOLD: ${HIGH_TOKEN_THRESHOLD:-4000}
       TOKEN_COUNT_CHECK: ${TOKEN_COUNT_CHECK:-}

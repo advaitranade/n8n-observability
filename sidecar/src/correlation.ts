@@ -7,13 +7,14 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 export type CorrelationSource = 'ingest' | 'retry' | 'webhook';
 export const CORRELATION_RANK: Record<CorrelationSource, number> = { webhook: 1, retry: 2, ingest: 3 };
 
-export const DEFAULT_CORRELATION_ID_PATHS = 'headers.x-correlation-id,body.correlation_id,body.order_id,body.id';
+/** Business ids first: a per-delivery header id would split one order retried 20 times into 20 items. */
+export const DEFAULT_CORRELATION_ID_PATHS = 'body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id';
 export const MAX_CORRELATION_ID_LENGTH = 200;
 
 const ROOTS = new Set(['headers', 'query', 'params', 'body']);
 
 /**
- * Parses CORRELATION_ID_PATHS ("headers.x-correlation-id, body.order_id"). Each path starts with
+ * Parses CORRELATION_ID_PATHS ("body.order_id, headers.x-correlation-id"). Each path starts with
  * headers, query, params or body, and is followed by keys (or array indexes) separated by dots.
  * Paths with another root are ignored.
  */

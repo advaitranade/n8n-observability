@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { findCorrelationId, parseCorrelationPaths } from '../src/correlation.js';
+import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths } from '../src/correlation.js';
+import { loadConfig } from '../src/config.js';
 import { REDACTED, extractWebhookPayload, redact, redactHeaders } from '../src/webhook.js';
 
 const opts = { maxBodyBytes: 10_000, now: 1_766_224_900_000 };
@@ -191,5 +192,38 @@ describe('correlation id from the webhook request', () => {
     // pinned test data without request shape is read as the body
     expect(extractWebhookPayload(execution({ order_id: 12 }), null, { ...opts, correlationPaths: parseCorrelationPaths('body.order_id') })!.correlation_id).toBe('12');
     expect(extractWebhookPayload(execution(request), null, opts)!.correlation_id).toBeNull(); // no paths configured
+  });
+});
+
+describe('default CORRELATION_ID_PATHS: the business id comes before a per-delivery header', () => {
+  const correlationPaths = loadConfig({}).correlationIdPaths;
+  // a sender that puts a new X-Correlation-Id on every delivery
+  const delivery = (n: number, body: unknown) => ({ headers: { 'content-type': 'application/json', 'X-Correlation-Id': `delivery-${n}` }, body });
+  const idOf = (webhookJson: unknown) => extractWebhookPayload(execution(webhookJson), null, { ...opts, correlationPaths })!.correlation_id;
+
+  it('uses the documented default order', () => {
+    expect(DEFAULT_CORRELATION_ID_PATHS).toBe('body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id');
+    expect(correlationPaths).toEqual(parseCorrelationPaths(DEFAULT_CORRELATION_ID_PATHS));
+  });
+
+  it('gives 20 deliveries of one order with different headers 1 id', () => {
+    const flat = new Set(Array.from({ length: 20 }, (_, n) => idOf(delivery(n, { order_id: 'ORD-1001', status: 'paid' }))));
+    expect([...flat]).toEqual(['ORD-1001']);
+    const nested = new Set(Array.from({ length: 20 }, (_, n) => idOf(delivery(n, { order: { id: 'ORD-1001', total: 49.5 } }))));
+    expect([...nested]).toEqual(['ORD-1001']);
+  });
+
+  it('gives 20 different orders 20 ids', () => {
+    const ids = new Set(Array.from({ length: 20 }, (_, n) => idOf(delivery(n, { order: { id: `ORD-${2000 + n}` } }))));
+    expect(ids.size).toBe(20);
+    expect(ids.has('ORD-2000')).toBe(true);
+  });
+
+  it('still uses the header when the request has no business id', () => {
+    expect(idOf(delivery(7, { event: 'ping' }))).toBe('delivery-7');
+    expect(findCorrelationId({ headers: { 'x-correlation-id': 'c-9' } }, correlationPaths)).toBe('c-9');
+    // body.id is the last resort, after the header
+    expect(findCorrelationId({ headers: { 'x-correlation-id': 'c-9' }, body: { id: 'evt_1' } }, correlationPaths)).toBe('c-9');
+    expect(findCorrelationId({ body: { id: 'evt_1' } }, correlationPaths)).toBe('evt_1');
   });
 });
