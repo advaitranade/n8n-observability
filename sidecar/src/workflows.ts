@@ -99,6 +99,32 @@ export class WorkflowCatalog {
     return classifyWorkflow(wf, this.telemetryWorkflows);
   }
 
+  /**
+   * Whether workflow `id` is a helper (a telemetry or error workflow, the ones the missed-run check skips).
+   * null when n8n cannot be asked right now; a workflow n8n does not have is not a helper.
+   */
+  async isHelper(id: string): Promise<boolean | null> {
+    if (this.telemetryWorkflows.includes(id)) {
+      return true;
+    }
+    const hit = this.cache.get(id);
+    if (hit && hit.wf && Date.now() - hit.at < this.ttlMs) {
+      return isHelperKind(hit.kind);
+    }
+    if (!this.n8n.findWorkflow) {
+      return isHelperKind((await this.get(id)).kind);
+    }
+    let wf: Obj | null;
+    try {
+      wf = await this.n8n.findWorkflow(id);
+    } catch {
+      return null;
+    }
+    const entry = { at: Date.now(), wf, kind: wf ? this.classify(wf) : null };
+    this.cache.set(id, entry);
+    return isHelperKind(entry.kind);
+  }
+
   /** Telemetry nodes of `wf`, resolving the sub-workflows it calls (best effort). */
   async telemetryNodesOf(wf: unknown): Promise<Set<string>> {
     const telemetryTargets = new Set<string>();
@@ -112,5 +138,93 @@ export class WorkflowCatalog {
       wf,
       (t) => (t.id !== null && (telemetryTargets.has(t.id) || this.telemetryWorkflows.includes(t.id))) || (t.name !== null && this.telemetryWorkflows.includes(t.name))
     );
+  }
+}
+
+export const isHelperKind = (kind: WorkflowKind | null | undefined): boolean => Boolean(kind?.telemetry || kind?.errorWorkflow);
+
+interface HelperRunStore {
+  traceOnlyWorkflowIds(): Promise<string[]>;
+  deleteTraceOnlyRuns(workflowIds: string[], opts?: { errorMode?: boolean }): Promise<string[]>;
+}
+
+interface Log {
+  info(obj: object, msg: string): void;
+  warn(obj: object, msg: string): void;
+}
+
+/**
+ * Keeps runs of helper workflows (telemetry and error workflows) out of what n8n's traces report, like the
+ * missed-run check does. `verdict` decides for a run as it arrives; `sweep` removes stored runs known only from a
+ * trace whose workflow turned out to be a helper, and is retried while n8n cannot be asked.
+ */
+export class HelperRunFilter {
+  private timer: NodeJS.Timeout | undefined;
+  private sweeping: Promise<{ removed: number; unchecked: number }> | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly catalog: WorkflowCatalog,
+    private readonly store: HelperRunStore,
+    private readonly log: Log,
+    private readonly opts: { enabled: boolean; retryMs?: number }
+  ) {}
+
+  /** true: a helper run, skip it. false: save it. null: n8n cannot be asked now; save it and sweep later. */
+  async verdict(workflowId: string | null | undefined, mode: string | null | undefined): Promise<boolean | null> {
+    if (mode === 'error') {
+      return true;
+    }
+    if (!workflowId || !this.opts.enabled) {
+      return false;
+    }
+    return this.catalog.isHelper(workflowId);
+  }
+
+  /** Sweeps again after `retryMs` (one timer at a time). */
+  later(): void {
+    if (this.closed || this.timer || !this.opts.enabled) {
+      return;
+    }
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.sweep().catch((err: unknown) => this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'helper workflow check failed'));
+    }, this.opts.retryMs ?? 60_000);
+    this.timer.unref?.();
+  }
+
+  async sweep(): Promise<{ removed: number; unchecked: number }> {
+    this.sweeping ??= this.runSweep().finally(() => (this.sweeping = null));
+    return this.sweeping;
+  }
+
+  close(): void {
+    this.closed = true;
+    clearTimeout(this.timer);
+  }
+
+  private async runSweep(): Promise<{ removed: number; unchecked: number }> {
+    if (!this.opts.enabled) {
+      return { removed: 0, unchecked: 0 };
+    }
+    const helpers: string[] = [];
+    let unchecked = 0;
+    for (const id of await this.store.traceOnlyWorkflowIds()) {
+      const helper = await this.catalog.isHelper(id);
+      if (helper === null) {
+        unchecked++;
+      } else if (helper) {
+        helpers.push(id);
+      }
+    }
+    const removed = await this.store.deleteTraceOnlyRuns(helpers, { errorMode: true });
+    if (removed.length) {
+      this.log.info({ removed: removed.length, workflows: helpers.length }, 'removed trace-only runs of helper workflows');
+    }
+    if (unchecked) {
+      this.log.warn({ workflows: unchecked }, 'n8n API unreachable: helper workflow check retried later');
+      this.later();
+    }
+    return { removed: removed.length, unchecked };
   }
 }

@@ -93,7 +93,17 @@ export interface Store {
   saveTraceNodes(nodes: TraceNode[]): Promise<void>;
   /** Node runs of an execution from its trace, in the order they started. */
   traceNodes(executionId: string): Promise<TraceNode[]>;
+  /** Workflow ids of runs known only from n8n's traces (no /ingest event), most recent first. */
+  traceOnlyWorkflowIds(): Promise<string[]>;
+  /**
+   * Deletes runs known only from n8n's traces that belong to `workflowIds` (and, with `errorMode`, any that ran in
+   * n8n's error mode), with their trace nodes and webhook requests. Reviewed runs are kept. Returns the deleted ids.
+   */
+  deleteTraceOnlyRuns(workflowIds: string[], opts?: { errorMode?: boolean }): Promise<string[]>;
 }
+
+/** A run that n8n's traces reported and no workflow sent to /ingest/*. */
+const TRACE_ONLY = 'has_trace_event = 1 AND has_error_event = 0 AND has_run_event = 0';
 
 const COLUMNS = [
   'execution_id',
@@ -1410,6 +1420,38 @@ export class SqlStore implements Store {
   async traceNodes(executionId: string): Promise<TraceNode[]> {
     const rows = await this.db.query('SELECT * FROM trace_nodes WHERE execution_id = ? ORDER BY started_at, span_id', [executionId]);
     return rows.map(toTraceNode);
+  }
+
+  async traceOnlyWorkflowIds(): Promise<string[]> {
+    const rows = await this.db.query<{ workflow_id: string }>(
+      `SELECT workflow_id FROM executions WHERE ${TRACE_ONLY} AND workflow_id IS NOT NULL GROUP BY workflow_id ORDER BY MAX(ts) DESC`
+    );
+    return rows.map((r) => String(r.workflow_id));
+  }
+
+  async deleteTraceOnlyRuns(workflowIds: string[], opts: { errorMode?: boolean } = {}): Promise<string[]> {
+    const deleted: string[] = [];
+    const remove = async (where: string, params: unknown[]) => {
+      const rows = await this.db.query<{ execution_id: string }>(
+        `DELETE FROM executions WHERE ${TRACE_ONLY} AND review_state IS NULL AND (${where}) RETURNING execution_id`,
+        params
+      );
+      deleted.push(...rows.map((r) => String(r.execution_id)));
+    };
+    for (let i = 0; i < workflowIds.length; i += 500) {
+      const chunk = workflowIds.slice(i, i + 500);
+      await remove(`workflow_id IN (${chunk.map(() => '?').join(', ')})`, chunk);
+    }
+    if (opts.errorMode) {
+      await remove("mode = 'error'", []);
+    }
+    for (let i = 0; i < deleted.length; i += 500) {
+      const chunk = deleted.slice(i, i + 500);
+      const list = chunk.map(() => '?').join(', ');
+      await this.db.query(`DELETE FROM trace_nodes WHERE execution_id IN (${list})`, chunk);
+      await this.db.query(`DELETE FROM webhook_payloads WHERE execution_id IN (${list})`, chunk);
+    }
+    return deleted;
   }
 
   /**

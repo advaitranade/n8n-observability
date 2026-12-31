@@ -345,6 +345,119 @@ for (const d of drivers) {
       expect((await post(a, Buffer.from([0x0a, 0xff, 0xff]))).statusCode).toBe(400);
     });
 
+    describe('helper workflows (telemetry and error workflows)', () => {
+      const post2 = (a: FastifyInstance, spans: ReadableSpan[]) => post(a, protobuf(spans));
+      const WORKFLOWS: Record<string, unknown> = {
+        wf_log: { id: 'wf_log', name: 'Log Run Telemetry (sub-workflow)', nodes: [
+          { name: 'When Executed by Another Workflow', type: 'n8n-nodes-base.executeWorkflowTrigger' },
+          { name: 'Send to Sidecar', type: 'n8n-nodes-base.httpRequest', parameters: { url: 'http://sidecar:4000/ingest/run' } },
+        ] },
+        wf_err: { id: 'wf_err', name: 'Global Error Workflow', nodes: [
+          { name: 'Error Trigger', type: 'n8n-nodes-base.errorTrigger' },
+          { name: 'Report', type: 'n8n-nodes-base.httpRequest', parameters: { url: 'http://sidecar:4000/ingest/error' } },
+        ] },
+        wf_traced: { id: 'wf_traced', name: 'Traced Orders', nodes: [{ name: 'Webhook', type: 'n8n-nodes-base.webhook' }, { name: 'Set', type: 'n8n-nodes-base.set' }] },
+        wf_sub: { id: 'wf_sub', name: 'Price Lookup (sub-workflow)', nodes: [
+          { name: 'When Executed by Another Workflow', type: 'n8n-nodes-base.executeWorkflowTrigger' },
+          { name: 'Lookup', type: 'n8n-nodes-base.httpRequest', parameters: { url: 'https://prices.example.com/v1' } },
+        ] },
+      };
+      const n8nState = { down: false };
+      const n8nFetch = vi.fn<typeof fetch>(async (input) => {
+        if (n8nState.down) {
+          throw new TypeError('fetch failed');
+        }
+        const m = /\/api\/v1\/workflows\/([^/?]+)/.exec(String(input));
+        const wf = m ? WORKFLOWS[decodeURIComponent(m[1]!)] : undefined;
+        return wf ? new Response(JSON.stringify(wf), { status: 200, headers: { 'content-type': 'application/json' } }) : new Response('{}', { status: 404 });
+      });
+      const of = (workflowId: string) => ({ 'n8n.workflow.id': workflowId, 'n8n.workflow.name': String((WORKFLOWS[workflowId] as { name?: string } | undefined)?.name ?? workflowId) });
+      const run = (id: string, workflowId: string, mode = 'webhook') => [
+        nodeSpan(id, 'First', { extra: of(workflowId) }),
+        workflowSpan(id, 'success', { mode, extra: of(workflowId) }),
+      ];
+
+      async function startWith(store: SqlStore, overrides: Partial<Config> = {}) {
+        const config: Config = { ...loadConfig({}), sqlitePath: ':memory:', enrichDelayMs: 60_000, missedRunPollMs: 0, ...overrides };
+        const n8n = createN8nClient({ baseUrl: 'http://n8n:5678', apiKey: 'k', timeoutMs: 1000, fetchImpl: n8nFetch });
+        const a = await buildApp({ config, store, n8n, logger: false, helperRetryMs: 20 });
+        await a.ready();
+        return a;
+      }
+      async function freshStore() {
+        const driver = d.make();
+        for (const t of TABLES) {
+          await driver.exec(`DROP TABLE IF EXISTS ${t}`);
+        }
+        const store = new SqlStore(driver);
+        await store.init();
+        return store;
+      }
+      afterEach(() => {
+        n8nState.down = false;
+      });
+
+      it('skips runs of telemetry and error workflows with their node runs, and keeps normal workflows and sub-workflows', async () => {
+        const store = await freshStore();
+        app = await startWith(store);
+        expect((await post2(app, [...run('2001', 'wf_log', 'integrated'), ...run('2002', 'wf_err'), ...run('2003', 'wf_traced'), ...run('2004', 'wf_sub', 'integrated')])).statusCode).toBe(200);
+        // node spans first, the run span in a later request: still recognised from the node spans' identity
+        expect((await post2(app, [nodeSpan('2005', 'Send to Sidecar', { extra: of('wf_log') })])).statusCode).toBe(200);
+        expect((await post2(app, [workflowSpan('2005', 'success', { mode: 'integrated', extra: of('wf_log') })])).statusCode).toBe(200);
+        // n8n's error mode is a helper run whatever the workflow
+        expect((await post2(app, run('2006', 'wf_unknown', 'error'))).statusCode).toBe(200);
+
+        for (const id of ['2001', '2002', '2005', '2006']) {
+          expect(await store.getByExecutionId(id)).toBeNull();
+          expect(await store.traceNodes(id)).toEqual([]);
+        }
+        expect(await store.getByExecutionId('2003')).toMatchObject({ workflow_id: 'wf_traced', has_trace_event: true });
+        expect(await store.getByExecutionId('2004')).toMatchObject({ workflow_id: 'wf_sub', mode: 'integrated', has_trace_event: true });
+        expect((await store.traceNodes('2004')).map((n) => n.node_name)).toEqual(['First']);
+      });
+
+      it('saves the run while n8n is unreachable and removes it once n8n says it was a helper', async () => {
+        const store = await freshStore();
+        n8nState.down = true;
+        app = await startWith(store);
+        await post2(app, [...run('2101', 'wf_log', 'integrated'), ...run('2102', 'wf_traced'), ...run('2103', 'wf_sub', 'integrated')]);
+        expect(await store.getByExecutionId('2101')).toMatchObject({ workflow_id: 'wf_log' });
+        expect(await store.traceNodes('2101')).toHaveLength(1);
+
+        n8nState.down = false; // the retry runs on its own
+        await vi.waitFor(async () => expect(await store.getByExecutionId('2101')).toBeNull(), { timeout: 3000, interval: 20 });
+        expect(await store.traceNodes('2101')).toEqual([]);
+        expect(await store.getByExecutionId('2102')).not.toBeNull();
+        expect(await store.getByExecutionId('2103')).not.toBeNull();
+      });
+
+      it('removes stored trace-only runs of helper workflows at startup, and keeps runs a workflow also reported', async () => {
+        const store = await freshStore();
+        n8nState.down = true;
+        app = await startWith(store);
+        await post2(app, [...run('2201', 'wf_log', 'integrated'), ...run('2202', 'wf_err'), ...run('2203', 'wf_traced'), ...run('2204', 'wf_log', 'integrated')]);
+        await app.inject({ method: 'POST', url: '/ingest/run', payload: { workflow_id: 'wf_log', execution_id: '2204', status: 'success' } });
+        await app.close();
+
+        n8nState.down = false;
+        app = await startWith(store);
+        await vi.waitFor(async () => expect(await store.getByExecutionId('2201')).toBeNull(), { timeout: 3000, interval: 20 });
+        expect(await store.getByExecutionId('2202')).toBeNull();
+        expect(await store.getByExecutionId('2203')).toMatchObject({ workflow_id: 'wf_traced' });
+        expect(await store.getByExecutionId('2204')).toMatchObject({ has_run_event: true, has_trace_event: true });
+        expect(await store.traceOnlyWorkflowIds()).toEqual(['wf_traced']);
+      });
+
+      it('answers n8n\'s HEAD check with 200, without a token', async () => {
+        const store = await freshStore();
+        app = await startWith(store, { ingestToken: 'secret-ingest' });
+        expect((await app.inject({ method: 'HEAD', url: '/v1/traces' })).statusCode).toBe(200);
+        await app.close();
+        app = await startWith(store, { tracesEnabled: false });
+        expect((await app.inject({ method: 'HEAD', url: '/v1/traces' })).statusCode).toBe(404);
+      });
+    });
+
     it('is protected by INGEST_TOKEN, and can be turned off', async () => {
       const { app: a } = await start({ ingestToken: 'secret-ingest' });
       const body = protobuf([workflowSpan('1010', 'success')]);

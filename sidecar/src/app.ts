@@ -10,9 +10,9 @@ import { MissedRunPoller } from './missedRuns.js';
 import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.js';
 import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
 import { MAX_TRACE_BODY_BYTES, decodeTraceRequest } from './otlp.js';
-import { groupSpans, traceEvent } from './traces.js';
+import { groupSpans, traceEvent, traceModeOf } from './traces.js';
 import type { ExecutionRow, TelemetryEvent } from './types.js';
-import { WorkflowCatalog } from './workflows.js';
+import { HelperRunFilter, WorkflowCatalog } from './workflows.js';
 
 export interface AppDeps {
   config: Config;
@@ -22,6 +22,8 @@ export interface AppDeps {
   /** For tests: how alerts are sent, and how often due alerts are looked for. */
   alertFetch?: typeof fetch;
   alertPollMs?: number;
+  /** For tests: how soon helper workflows are checked again while n8n is unreachable. */
+  helperRetryMs?: number;
 }
 
 const MAX_BATCH = 500;
@@ -133,6 +135,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   const catalog = new WorkflowCatalog(n8n, config.telemetryWorkflows);
+  const helperRuns = new HelperRunFilter(catalog, store, app.log, { enabled: n8n.configured, retryMs: deps.helperRetryMs });
   const enricher = new Enricher(store, n8n, {
       delayMs: config.enrichDelayMs,
       maxAttempts: config.enrichMaxAttempts,
@@ -170,10 +173,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.addHook('onClose', async () => {
     clearTimeout(tokenBackfill);
     missedRuns.stop();
+    helperRuns.close();
     alerter?.stop();
     enricher.close();
   });
   app.addHook('onReady', async () => missedRuns.start());
+  // Runs of helper workflows saved from traces (before they were skipped, or while n8n was unreachable).
+  app.addHook('onReady', async () => {
+    if (config.tracesEnabled) {
+      void helperRuns.sweep().catch((err: unknown) => app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'helper workflow check failed'));
+    }
+  });
   app.addHook('onReady', async () => alerter?.start());
   // Token counts for stored runs n8n still has; in the background so startup is not held up.
   app.addHook('onReady', async () => {
@@ -259,6 +269,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return { ok: db, db, n8n_configured: n8n.configured, enrich_pending: enricher.pendingCount, missed_run_poll: missedRuns.enabled, traces: config.tracesEnabled };
   });
 
+  // n8n checks the OTLP endpoint with a bare HEAD request at startup (no token); it reveals nothing.
+  app.head('/v1/traces', async (_req, reply) => reply.code(config.tracesEnabled ? 200 : 404).send());
+
   // ---------------------------------------------------------------- ingestion (n8n -> sidecar)
   await app.register(async (ingest) => {
     ingest.addHook('onRequest', requireToken(config.ingestToken, 'x-ingest-token'));
@@ -317,8 +330,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         const { spans, json } = decodeTraceRequest(body, req.headers['content-type'], req.headers['content-encoding'] as string | undefined);
         const batch = groupSpans(spans);
-        await store.saveTraceNodes(batch.nodes);
         const ids = new Set([...batch.workflowSpans.keys(), ...batch.nodes.map((nd) => nd.execution_id)]);
+        // Telemetry and error workflows are skipped, as by the missed-run check. When n8n cannot be asked which
+        // kind a workflow is, the run is saved and checked again later.
+        const helpers = new Set<string>();
+        let unchecked = false;
+        for (const id of ids) {
+          const workflowId = batch.identity.get(id)?.workflow_id ?? (await store.getByExecutionId(id))?.workflow_id;
+          const helper = await helperRuns.verdict(workflowId, traceModeOf(batch.workflowSpans.get(id) ?? []));
+          if (helper) {
+            helpers.add(id);
+            ids.delete(id);
+          }
+          unchecked ||= helper === null;
+        }
+        await store.saveTraceNodes(batch.nodes.filter((nd) => !helpers.has(nd.execution_id)));
         const events: TelemetryEvent[] = [];
         for (const id of ids) {
           // Node spans can arrive in an earlier request than their run's span: work from every node saved so far.
@@ -327,7 +353,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           );
         }
         const res = await handle(events);
-        req.log.debug({ spans: spans.length, runs: res.count, ignored: batch.ignored }, 'traces received');
+        if (unchecked) {
+          helperRuns.later();
+        }
+        req.log.debug({ spans: spans.length, runs: res.count, helper_runs: helpers.size, ignored: batch.ignored }, 'traces received');
         // OTLP: an empty ExportTraceServiceResponse means everything was accepted.
         return json ? reply.code(200).send({}) : reply.code(200).type('application/x-protobuf').send(Buffer.alloc(0));
       });

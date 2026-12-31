@@ -68,6 +68,10 @@ function exceptionOf(span: OtlpSpan): { type: string | null; message: string | n
 
 export const executionIdOf = (span: OtlpSpan): string | null => text(span.attributes[A.executionId], 128);
 
+/** The execution mode a run's workflow spans report (n8n.execution.mode), or null. */
+export const traceModeOf = (workflowSpans: OtlpSpan[]): string | null =>
+  workflowSpans.map((s) => text(s.attributes[A.mode], 64)).find((m) => m !== null) ?? null;
+
 /** A node run, ready to be saved. */
 export function traceNodeOf(span: OtlpSpan, parentNode: string | null): TraceNode | null {
   const execution_id = executionIdOf(span);

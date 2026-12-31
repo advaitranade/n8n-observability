@@ -15,6 +15,11 @@ export interface N8nClient {
   getExecutionMeta(id: string): Promise<Record<string, unknown>>;
   /** Best-effort: returns null on any failure (used only to enrich node types/models). */
   getWorkflow(id: string): Promise<Record<string, unknown> | null>;
+  /**
+   * A workflow definition, or null when n8n says it does not exist. Throws (UpstreamError) when n8n cannot be
+   * asked: unreachable, timed out, not configured, or the key is rejected.
+   */
+  findWorkflow?(id: string): Promise<Record<string, unknown> | null>;
   /** One page of executions, newest first, without node data (`{data, nextCursor}`). */
   listExecutions(opts: { limit: number; cursor?: string | null }): Promise<Record<string, unknown>>;
   /** One page of workflows (`{data, nextCursor}`). */
@@ -96,6 +101,19 @@ export function createN8nClient(opts: N8nClientOptions): N8nClient {
         return await get(`/workflows/${encodeURIComponent(id)}`);
       } catch {
         return null;
+      }
+    },
+    async findWorkflow(id) {
+      if (!SAFE_ID.test(id)) {
+        return null;
+      }
+      try {
+        return await get(`/workflows/${encodeURIComponent(id)}`);
+      } catch (e) {
+        if (e instanceof UpstreamError && e.upstreamStatus === 404) {
+          return null;
+        }
+        throw e;
       }
     },
     listExecutions(opts) {
