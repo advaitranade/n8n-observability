@@ -275,3 +275,9 @@ npm run e2e                                   # Playwright via @grafana/plugin-e
 On Windows, `@grafana/create-plugin` refuses to run (it requires WSL). This repo was scaffolded inside a `node:22` container.
 
 **Plugin ID.** The ID `n8n-execution-inspector-panel` loads fine as an unsigned plugin (verified on Grafana 13.2.4). The Grafana *catalog* schema only allows one middle segment (`org-name-panel`), so signing or publishing would require renaming it, for example to `n8n-executioninspector-panel`. That is the name create-plugin originally generated.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Advait Ranade.
+
+The Grafana panel in `grafana-plugin/` was scaffolded with Grafana's `@grafana/create-plugin` and keeps the Apache-2.0 [license file](grafana-plugin/LICENSE) that came with it; its `.config/` folder is Grafana's and is used unchanged.
