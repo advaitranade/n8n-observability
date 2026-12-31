@@ -63,8 +63,10 @@ export interface Config {
   tracesEnabled: boolean;
   /** Look for finished runs that never reported this often (MISSED_RUN_POLL_SECONDS, 0 disables). */
   missedRunPollMs: number;
-  /** How far back the first poll after startup looks (MISSED_RUN_LOOKBACK_HOURS). */
+  /** How far back the very first poll looks (MISSED_RUN_LOOKBACK_HOURS); later polls read on from the last one. */
   missedRunLookbackMs: number;
+  /** Most runs one poll reads from n8n (MISSED_RUN_MAX_PER_POLL, default 2000); the next polls read on. */
+  missedRunMaxPerPoll: number;
   /** The Telescope Replay webhook in n8n (REPLAY_WEBHOOK_URL). Replay is off until it, REPLAY_WEBHOOK_TOKEN and READ_TOKEN are set. */
   replayWebhookUrl?: string;
   /** Sent as X-Replay-Token; the webhook's Header Auth credential checks it (REPLAY_WEBHOOK_TOKEN). */
@@ -146,6 +148,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     tracesEnabled: !/^(0|false|no|off)$/i.test(env.TRACES_ENABLED ?? ''),
     missedRunPollMs: Math.max(0, int(env.MISSED_RUN_POLL_SECONDS, 300)) * 1000,
     missedRunLookbackMs: Math.max(1, int(env.MISSED_RUN_LOOKBACK_HOURS, 24)) * 3_600_000,
+    missedRunMaxPerPoll: Math.max(1, int(env.MISSED_RUN_MAX_PER_POLL, 2000)),
     replayWebhookUrl: httpUrl(env.REPLAY_WEBHOOK_URL, 'REPLAY_WEBHOOK_URL'),
     replayWebhookToken: env.REPLAY_WEBHOOK_TOKEN || undefined,
     replayTimeoutMs: Math.max(1, int(env.REPLAY_TIMEOUT_SECONDS, 120)) * 1000,

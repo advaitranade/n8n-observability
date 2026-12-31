@@ -1,5 +1,6 @@
 import type {
   BlindItems,
+  PollingStatus,
   ComparisonCost,
   CostReport,
   CostSummary,
@@ -224,6 +225,10 @@ export class SidecarClient {
 
   comparison(id: string, signal?: AbortSignal): Promise<Comparison> {
     return this.get(`/api/comparisons/${encodeURIComponent(id)}`, signal);
+  }
+
+  polling(signal?: AbortSignal): Promise<PollingStatus> {
+    return this.get('/api/polling', signal);
   }
 
   cost(q: Pick<ExecutionQuery, 'from' | 'to' | 'workflow'>, signal?: AbortSignal): Promise<CostReport> {

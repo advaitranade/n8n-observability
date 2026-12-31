@@ -248,7 +248,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     n8n,
     catalog,
     enricher,
-    { intervalMs: config.missedRunPollMs, lookbackMs: config.missedRunLookbackMs },
+    { intervalMs: config.missedRunPollMs, lookbackMs: config.missedRunLookbackMs, maxPerPoll: config.missedRunMaxPerPoll },
     app.log
   );
   let tokenBackfill: NodeJS.Timeout | undefined;
@@ -356,6 +356,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       replays: 'GET /api/executions/:executionId/replays?node_name=&run_index=',
       all_reviews: 'GET /api/reviews?verdict=&limit=',
       comparisons: 'POST /api/comparisons/plan, POST|GET /api/comparisons, GET|DELETE /api/comparisons/:id',
+      polling: 'GET /api/polling',
       cost: 'GET /api/prices, GET /api/cost, GET /api/executions/:id/cost, GET /api/comparisons/:id/cost',
       scores: 'GET /api/comparisons/:id/score, GET|PUT /api/comparisons/:id/blind, POST /api/comparisons/:id/judge[/plan]',
       error_group_state: 'GET|PUT /api/error-groups/state',
@@ -569,6 +570,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         return { prices: prices.current(), total: { ...total, lines: undefined }, workflows, models: total.lines };
       }
     );
+
+    // How reading n8n goes: warnings when runs may be deleted from n8n before they are read, and the rate limit.
+    api.get('/api/polling', async () => {
+      const rl = n8n.rateLimit?.() ?? null;
+      return { ...missedRuns.status(), n8n_configured: n8n.configured, rate_limit: rl };
+    });
 
     // Redacted webhook request captured for an execution (kept after n8n prunes the execution).
     api.get('/api/executions/:id/webhook', async (req, reply) => {

@@ -99,6 +99,11 @@ export interface Store {
   deleteRating(comparisonId: string, target: string, rater: Rating['rater']): Promise<void>;
   judgeProgress(id: string, update: { status: 'running' | 'done' | 'interrupted'; done: number; planned?: number; provider?: string; model?: string }): Promise<void>;
   saveModelTokens(executionId: string, rows: ModelTokens[], source: 'execution' | 'trace'): Promise<void>;
+  /** A small value kept across restarts (sidecar_meta). */
+  getMeta(key: string): Promise<string | null>;
+  setMeta(key: string, value: string): Promise<void>;
+  /** Whether a run from n8n (with an execution id) started before ts. */
+  hasRunBefore(ts: number): Promise<boolean>;
   markModelTokensRead(executionId: string): Promise<void>;
   modelTokens(executionIds: string[]): Promise<Map<string, ModelTokens[]>>;
   modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number }>>;
@@ -1289,6 +1294,20 @@ export class SqlStore implements Store {
     if (source === 'execution') {
       await this.db.query('UPDATE executions SET model_tokens_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
     }
+  }
+
+  async getMeta(key: string): Promise<string | null> {
+    const [row] = await this.db.query<{ value: string }>('SELECT value FROM sidecar_meta WHERE key = ?', [key]);
+    return row ? String(row.value) : null;
+  }
+
+  async setMeta(key: string, value: string): Promise<void> {
+    await this.db.query('INSERT INTO sidecar_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', [key, value]);
+  }
+
+  async hasRunBefore(ts: number): Promise<boolean> {
+    const rows = await this.db.query('SELECT 1 AS x FROM executions WHERE execution_id IS NOT NULL AND ts < ? LIMIT 1', [ts]);
+    return rows.length > 0;
   }
 
   /** Marks a run whose execution data cannot give per-model tokens (n8n no longer has it): not asked for again. */

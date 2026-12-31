@@ -1,0 +1,140 @@
+# Telescope for an n8n this project does not host (n8n Cloud, a company's own server): only the sidecar
+# and Grafana. The sidecar reads runs from the n8n API; see README "Use with n8n Cloud".
+#
+#   cp .env.example .env    # set N8N_BASE_URL, N8N_API_KEY, READ_TOKEN, INGEST_TOKEN, GRAFANA_ADMIN_PASSWORD
+#   docker compose -f docker-compose.external.yml --profile build run --rm plugin-builder
+#   docker compose -f docker-compose.external.yml up -d --build
+#
+# A separate project name and volumes, so it never touches the data of docker-compose.yml.
+name: telescope-external
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  sidecar:
+    <<: *restart
+    build: ./sidecar
+    image: n8n-telemetry-sidecar:local
+    ports:
+      # the browser (Grafana panel) calls the read API; to receive the Error Workflow and telemetry calls from
+      # n8n Cloud, publish /ingest/* behind HTTPS with INGEST_TOKEN set (README "Use with n8n Cloud")
+      - "${BIND_ADDRESS:-127.0.0.1}:${SIDECAR_HOST_PORT:-4000}:4000"
+    environment:
+      # fixed inside the container
+      PORT: "4000"
+      HOST: 0.0.0.0
+      SQLITE_PATH: /data/telemetry.db
+      # your n8n: https://name.app.n8n.cloud or your company's server (no /api/v1)
+      N8N_BASE_URL: ${N8N_BASE_URL:?set N8N_BASE_URL in .env to your n8n address}
+      # storage and retention
+      DATABASE_URL: ${DATABASE_URL:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      DAILY_TOTALS_RETENTION_DAYS: ${DAILY_TOTALS_RETENTION_DAYS:-}
+      # n8n API
+      N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:-${N8N_BASE_URL}}
+      # read-only key: execution:list, execution:read, workflow:list, workflow:read
+      N8N_API_KEY: ${N8N_API_KEY:?set N8N_API_KEY in .env from Settings > n8n API}
+      N8N_TIMEOUT_MS: ${N8N_TIMEOUT_MS:-}
+      # access
+      CORS_ORIGINS: ${CORS_ORIGINS:-${GRAFANA_PUBLIC_URL:-http://localhost:3000}}
+      INGEST_TOKEN: ${INGEST_TOKEN:-}
+      READ_TOKEN: ${READ_TOKEN:-}
+      # sources of runs
+      # n8n Cloud does not let you set N8N_OTEL_*; on your own server see README "Use with n8n Cloud" (untested there)
+      TRACES_ENABLED: ${TRACES_ENABLED:-false}
+      TELEMETRY_WORKFLOWS: ${TELEMETRY_WORKFLOWS:-}
+      # polling is how runs arrive here: every minute unless set
+      MISSED_RUN_POLL_SECONDS: ${MISSED_RUN_POLL_SECONDS:-60}
+      MISSED_RUN_LOOKBACK_HOURS: ${MISSED_RUN_LOOKBACK_HOURS:-}
+      MISSED_RUN_MAX_PER_POLL: ${MISSED_RUN_MAX_PER_POLL:-}
+      ENRICH_DELAY_MS: ${ENRICH_DELAY_MS:-}
+      ENRICH_MAX_ATTEMPTS: ${ENRICH_MAX_ATTEMPTS:-}
+      # what is read from each run
+      MAX_ITEMS_PER_NODE: ${MAX_ITEMS_PER_NODE:-}
+      CAPTURE_WEBHOOK_DATA: ${CAPTURE_WEBHOOK_DATA:-}
+      WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
+      CORRELATION_ID_PATHS: ${CORRELATION_ID_PATHS-body.order_id,body.order.id,body.correlation_id,headers.x-correlation-id,body.id}
+      MASK_FIELDS: ${MASK_FIELDS:-}
+      HIGH_TOKEN_THRESHOLD: ${HIGH_TOKEN_THRESHOLD:-4000}
+      TOKEN_COUNT_CHECK: ${TOKEN_COUNT_CHECK:-}
+      WAIT_TIME_CHECK: ${WAIT_TIME_CHECK:-}
+      EMPTY_RESULT_CHECK: ${EMPTY_RESULT_CHECK:-}
+      EMPTY_RESULT_WORKFLOWS: ${EMPTY_RESULT_WORKFLOWS:-}
+      # alerts for new and returning error groups
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      ALERT_DELAY_MS: ${ALERT_DELAY_MS:-}
+      ALERT_DASHBOARD_URL: ${ALERT_DASHBOARD_URL:-}
+      # replaying AI steps through the Telescope Replay workflow (off until the URL, its token and READ_TOKEN are set)
+      REPLAY_WEBHOOK_URL: ${REPLAY_WEBHOOK_URL:-}
+      REPLAY_WEBHOOK_TOKEN: ${REPLAY_WEBHOOK_TOKEN:-}
+      REPLAY_TIMEOUT_SECONDS: ${REPLAY_TIMEOUT_SECONDS:-}
+      REPLAY_MAX_OUTPUT_TOKENS: ${REPLAY_MAX_OUTPUT_TOKENS:-}
+      REPLAY_MAX_CALLS: ${REPLAY_MAX_CALLS:-}
+      # model prices per million tokens (copy prices/prices.example.json to prices/prices.json)
+      PRICES_FILE: ${PRICES_FILE:-/prices/prices.json}
+      LOG_LEVEL: ${SIDECAR_LOG_LEVEL:-info}
+      # a company server signed by its own CA: put the CA in ./certs and set NODE_EXTRA_CA_CERTS=/certs/<file>.pem
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
+    volumes:
+      - sidecar_data:/data
+      - ./prices:/prices:ro
+      - ./certs:/certs:ro
+
+  grafana:
+    <<: *restart
+    # Stock Grafana OSS. grafana/grafana is the OSS edition; the legacy grafana/grafana-oss repository
+    # stopped at 13.0.2, below this plugin's minimum (13.2.0).
+    image: ${GRAFANA_IMAGE:-grafana/grafana}:${GRAFANA_VERSION:-13.2.4}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000"
+    environment:
+      GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: n8n-execution-inspector-panel
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_SERVER_ROOT_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3000}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/json/n8n-observability.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana-plugin/dist:/var/lib/grafana/plugins/n8n-execution-inspector-panel:ro
+      - ./grafana-provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      sidecar:
+        condition: service_healthy
+
+  # Optional durable store for the sidecar: docker compose --profile postgres up -d
+  # and DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemetry in .env
+  postgres:
+    <<: *restart
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telemetry}
+      POSTGRES_DB: telemetry
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 5s
+      retries: 10
+
+  # One-shot builder so the plugin can be compiled without a local Node 24 toolchain:
+  #   docker compose --profile build run --rm plugin-builder
+  plugin-builder:
+    profiles: ["build"]
+    image: node:24-bookworm
+    working_dir: /work
+    command: sh -c "npm ci --no-audit --no-fund && npm run build"
+    volumes:
+      - ./grafana-plugin:/work
+      - plugin_node_modules:/work/node_modules
+
+volumes:
+  sidecar_data:
+  grafana_data:
+  postgres_data:
+  plugin_node_modules:

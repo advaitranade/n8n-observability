@@ -26,6 +26,7 @@ Not affiliated with n8n or Grafana Labs.
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
 | `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |
 | `docker-compose.yml` | n8n, sidecar, Grafana, plus optional `postgres` and `build` profiles. |
+| `docker-compose.external.yml` | Only the sidecar and Grafana, for an n8n this project doesn't host, such as n8n Cloud (see *Use with n8n Cloud*). |
 
 ## Quick start
 
@@ -78,6 +79,89 @@ The Error Trigger only fires for production executions (trigger, webhook, schedu
 ### Import the dashboards into an existing Grafana
 
 If you run your own Grafana instead of the provisioned one, import the files in [`dashboards/`](dashboards/) with **Dashboards → New → Import**. The import form asks for the sidecar URL, or for your SQLite datasource. See [dashboards/README.md](dashboards/README.md).
+
+## Use with n8n Cloud
+
+For an n8n this project doesn't host, such as n8n Cloud or a company's own server, use `docker-compose.external.yml`. It runs only the sidecar and Grafana (plus the same optional `postgres` and `build` profiles). The sidecar reads runs from the n8n API over HTTPS. It has its own project name (`telescope-external`) and volumes, so it never touches the data of `docker-compose.yml`, which is unchanged.
+
+### 1. Set these in `.env` first
+
+| Setting | Why |
+| --- | --- |
+| `N8N_BASE_URL` | Your n8n, without `/api/v1`: `https://name.app.n8n.cloud` or your server's address. Compose stops with a message when it's missing. `N8N_PUBLIC_URL` defaults to it, for the *Open in n8n* links. |
+| `N8N_API_KEY` | n8n: **Settings → n8n API → Create an API key**, with the scopes below. It stays in the sidecar; the browser never sees it. |
+| `READ_TOKEN` | Always. The read API serves your run data, prompts and answers; set the same token in the panel options. Replay, Compare and the AI judge need it too. |
+| `INGEST_TOKEN` | Before `/ingest/*` is reachable from n8n (see below). Add `Authorization: Bearer <token>` to the HTTP Request nodes of the templates. |
+| `GRAFANA_ADMIN_PASSWORD` | Grafana's admin password (default `admin`). |
+| `REPLAY_WEBHOOK_TOKEN` | Only for Replay: the same value goes in the Replay workflow's Header Auth credential. |
+
+Use long random tokens of letters and digits, for example `openssl rand -hex 24`.
+
+**API key scopes.** The sidecar only reads. The smallest set it needs is:
+
+| Scope | For |
+| --- | --- |
+| `execution:list` | Listing recent runs: the polling |
+| `execution:read` | One run with its data: errors, timing, tokens, the webhook request, the drawer |
+| `workflow:list` | Recognising the telemetry, error and Replay workflows |
+| `workflow:read` | Workflow names, node types and models |
+
+Scopes are on every plan from n8n 2.14; before that only on Enterprise, and other keys can do everything the account can, so keep the key server-side. If a scope is missing, n8n answers 403 and the sidecar's log and the panel name the scopes to add.
+
+### 2. Start it
+
+```bash
+docker compose -f docker-compose.external.yml --profile build run --rm plugin-builder   # build the panel once
+docker compose -f docker-compose.external.yml up -d --build
+```
+
+Grafana is on http://localhost:3000 and the sidecar on http://localhost:4000, both on `127.0.0.1` unless you set `BIND_ADDRESS`.
+
+**A company server signed by its own CA**: put the CA certificate (PEM) in `./certs` and set `NODE_EXTRA_CA_CERTS=/certs/company-ca.pem` in `.env`. Without it, the sidecar says that n8n's certificate isn't trusted. n8n Cloud needs nothing here.
+
+### What works with polling only
+
+With nothing imported into n8n and nothing public, the sidecar polls every 60 s (`MISSED_RUN_POLL_SECONDS`), and brings in each saved production run once it has finished. This works:
+
+- every run's status, timing, waiting time and workflow, in the table, the stats and the daily totals;
+- failed runs with n8n's error message, description and failed node, and error groups (marked fixed, reopened);
+- the drawer: node input and output, the AI tab, reviews;
+- tokens, tokens per model and cost; the empty-result check;
+- the webhook request that started a run (masked), and correlation ids taken from it;
+- Replay, Compare and Score, and alerts. These are calls the sidecar makes *to* n8n webhooks, which are public on n8n Cloud.
+
+This doesn't work with polling only:
+
+- **Runs n8n doesn't save.** A workflow set not to save successful runs, or runs n8n deleted before a poll (see below), can only come from the *Log Run Telemetry* call.
+- **What only the telemetry call sends**: its own `outcome_tag`, `token_count` and `correlation_id`.
+- **Runs within seconds**: a polled run shows up within one poll interval (60 s).
+- Manual (editor) test runs are skipped, as always.
+
+### What needs a public HTTPS address
+
+These are calls *from* n8n *to* the sidecar. n8n Cloud can only reach a public address, so put the sidecar behind HTTPS (a reverse proxy or a tunnel) with `INGEST_TOKEN` set. Publish only these paths; the panel's `/api/*` only has to reach your users' browsers.
+
+| From n8n | Sidecar path | Gives |
+| --- | --- | --- |
+| *Global Error Workflow* template | `POST /ingest/error` | Failures within seconds instead of the next poll |
+| *Log Run Telemetry* template | `POST /ingest/run` | Runs n8n doesn't save, and your own outcome tags, token counts and correlation ids |
+| n8n's OpenTelemetry traces | `POST /v1/traces` | Items, model and tokens per node. **Tracing on n8n Cloud is untested.** On your own server, set the `N8N_OTEL_*` variables as in `docker-compose.yml`, with your public sidecar URL as the endpoint and `TRACES_ENABLED=true` |
+
+### Rate limits, and runs n8n deletes
+
+- **Rate limits.** n8n 2.47+ can limit API requests per key. On a `429`, the sidecar waits for `Retry-After` plus up to 2 s, and every request waits together. It also slows down before a window runs out (`X-RateLimit-Remaining`). A request that would have to wait more than a minute gives up, and the next poll tries again.
+- **Busy periods.** One poll reads at most `MISSED_RUN_MAX_PER_POLL` (2000) new runs. Past that, the next polls read on from the same place in n8n's list instead of skipping the rest. After a restart, the sidecar reads on from where its last poll got to, however long ago. Only the very first poll uses `MISSED_RUN_LOOKBACK_HOURS`.
+- **Runs deleted before they are read.** n8n deletes the oldest runs by age or by count. On n8n Cloud, Start and Starter plans keep at most 2,500 runs for 7 days, Pro 25,000 for 30 days, and Enterprise 50,000. When the database is full, only the run's data goes and the record stays. The sidecar warns in the panel, in its log and at `GET /api/polling` when:
+
+  | Warning | When |
+  | --- | --- |
+  | *n8n may delete runs before they are read* | n8n keeps runs for less than three poll intervals (seen when n8n has deleted runs the sidecar already has) |
+  | *Runs may have been deleted from n8n before they were read* | n8n's oldest run started after the sidecar's last poll, for example after the sidecar was off |
+  | *Catching up with n8n* | More new runs than one poll reads |
+  | *n8n's API rate limit is slowing reads down* | n8n answered `429` recently |
+  | *Reading n8n failed* | For example a wrong key, a missing scope, or an untrusted certificate |
+
+  The fix is to poll more often, keep more runs in n8n, or send the runs with the *Log Run Telemetry* call. A warning stays shown for a day after it was last seen.
 
 ## What you get in Grafana
 
@@ -135,6 +219,7 @@ Panel options: *Default view* can also be *Compare* or *Cost*. *Sidecar URL* (th
 | `POST` | `/api/comparisons` | The same body plus `name` and `confirm_calls`, which must equal the number of calls. `409` when it doesn't, when the calls are over `REPLAY_MAX_CALLS`, or while replay is off. Starts the calls in the background (`202`) |
 | `GET` | `/api/comparisons` | Saved comparisons, newest first, with `status` (`running`, `done`, `interrupted`) and `calls_done` / `calls_planned` |
 | `GET` / `DELETE` | `/api/comparisons/:id` | One comparison with its `replays` (one per case and `variant_index`); delete removes it and its replays |
+| `GET` | `/api/polling` | How reading n8n goes: `last_poll_at`, `backlog`, `n8n_keeps_ms` (about how long n8n keeps runs, when seen), `rate_limit` and `warnings` (`deleted_before_read`, `short_retention`, `behind`, `rate_limited`, `poll_failed`) |
 | `GET` | `/api/prices` | The prices file as read: `path`, `loaded`, `currency`, `error` (what is wrong with it) and `prices` |
 | `GET` | `/api/cost` | `from`, `to`, `workflow`. Cost of the counted runs: `workflows` (runs, input/output tokens, `cost`), `models` (calls, tokens, `price`, `cost`) and `total`. `cost` is null for a model without a price; `estimated` marks costs from estimated tokens; `complete` is false when some model has no price |
 | `GET` | `/api/executions/:id/cost` | The run's cost per model. Each row of `/api/executions` also has `cost` (null without tokens per model) |
@@ -251,7 +336,7 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 
 **Token counts.** When a model provider returns no usage, n8n estimates the tokens from the visible text. It marks this with `tokenUsageEstimate` instead of `tokenUsage` on the model node, `tracing["n8n.llm.usage_reported"] = false` in its metadata, and `tracing["llm.tokens.estimated"] = true` on the AI step. The inspector uses the reported usage when it is there, otherwise the estimate, and sets `tokens_estimated: true` on that call. It also returns `reasoning_tokens` when the provider reports them (they are part of the response count). An AI step and its model sub-node both report the same call, so totals count the model node and set `tokens_counted_on` on the step. `llm_summary.tokens_estimated` is true when any part of the total is an estimate. When the workflow sends no `token_count`, the sidecar saves the run's total itself whenever it reads the execution data: the drawer's *Total tokens*, each LLM call counted once (`token_count_source: derived`). Runs with no AI step or no usage data keep it empty (`none`). A count the workflow sends (`workflow`) is never overwritten, and replaces one the sidecar counted. `token_count_estimated` says whether the count is an estimate: the sidecar's own total knows; for a sent count it is worked out from the run's data (all calls estimated, none, or matching the total or one call), else `null`. `/api/stats` returns `total_tokens_estimated` (overall and per workflow) and `token_count_runs`. Set `TOKEN_COUNT_CHECK=false` to stop the sidecar counting (it then reads execution data only for the other checks). The panel shows estimates as `~11 tokens` and reported counts as `11 tokens` (the Tokens column shows just the number), with the prompt / response / reasoning split on hover, and `—` in the Tokens tile while no run has a count.
 
-**Runs that never reported.** Every `MISSED_RUN_POLL_SECONDS` (5 minutes), the sidecar lists recent executions from the n8n API and imports the finished production runs it has no row for. That covers a workflow without the telemetry call, a branch that skipped it, or a crash. Imported runs are checked like any other: failed ones get their error from the execution data, successful ones get the empty result check. Each poll reads back to the previous poll (with overlap), and the first one after startup reads back `MISSED_RUN_LOOKBACK_HOURS`. Runs still in progress are looked at again until they finish. Manual (editor) runs, the telemetry sub-workflow and the error workflow are skipped. Stored ids are never imported twice, and a run that reports while a poll is running keeps its reported data.
+**Runs that never reported.** Every `MISSED_RUN_POLL_SECONDS` (5 minutes), the sidecar lists recent executions from the n8n API and imports the finished production runs it has no row for. That covers a workflow without the telemetry call, a branch that skipped it, or a crash. Imported runs are checked like any other: failed ones get their error from the execution data, successful ones get the empty result check. Each poll reads back to the previous poll (with overlap), also after a restart. Only the very first poll reads back `MISSED_RUN_LOOKBACK_HOURS`. A poll reads at most `MISSED_RUN_MAX_PER_POLL` new runs, and the next ones read on from there. `GET /api/polling` and the panel warn when n8n may delete runs before they are read (see *Use with n8n Cloud*). Runs still in progress are looked at again until they finish. Manual (editor) runs, the telemetry sub-workflow and the error workflow are skipped. Stored ids are never imported twice, and a run that reports while a poll is running keeps its reported data.
 
 ### Configuration (sidecar env)
 
@@ -285,7 +370,9 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `TELEMETRY_WORKFLOWS` | *(none)* | Extra telemetry or error workflows, by name or id. The two templates are recognised without it. |
 | `TRACES_ENABLED` | `true` | Accept n8n's OpenTelemetry traces on `POST /v1/traces` (`false` turns it off; in compose it also turns off n8n's tracing) |
 | `MISSED_RUN_POLL_SECONDS` | `300` | How often to import finished runs that never reported (`0` disables it) |
-| `MISSED_RUN_LOOKBACK_HOURS` | `24` | How far back the first poll after startup looks |
+| `MISSED_RUN_LOOKBACK_HOURS` | `24` | How far back the very first poll looks; later polls, also after a restart, read on from the last one |
+| `MISSED_RUN_MAX_PER_POLL` | `2000` | Most new runs one poll reads; the next polls read on from there |
+| `NODE_EXTRA_CA_CERTS` | — | Node's own setting: a PEM file of extra CAs to trust, for an n8n with a company certificate (`docker-compose.external.yml` mounts `./certs`) |
 | `N8N_TIMEOUT_MS` | `15000` | |
 | `REPLAY_WEBHOOK_URL` | — | The Telescope Replay webhook, e.g. `http://n8n:5678/webhook/telescope-replay`. Replay is off until this, `REPLAY_WEBHOOK_TOKEN` and `READ_TOKEN` are set |
 | `REPLAY_WEBHOOK_TOKEN` | — | Sent as `X-Replay-Token`; the webhook's Header Auth credential checks it |
@@ -335,6 +422,8 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 **Error groups with description and code (rules version 3).** On startup the sidecar adds the `error_code` column, then recalculates every stored signature with the run's error description, after the backups above (`signature_backup_v2`, and on SQLite `telemetry.db.bak-before-signatures-v3-<timestamp>`). Failures that shared a short message but had different descriptions become separate groups. Stored rows have no error code yet; codes are read for new failures.
 
 **n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
+
+**Polling.** The sidecar now keeps its place in n8n's list in `sidecar_meta`. After the first restart on this version, the first poll reads back `MISSED_RUN_LOOKBACK_HOURS` as before; later restarts read on from the last poll.
 
 **Replay, Compare, Score and Cost.** On startup the sidecar adds the `replays`, `comparisons`, `comparison_ratings` and `run_model_tokens` tables and the `model_tokens_at` column; nothing existing changes. It then reads the tokens per model of stored runs n8n still has, once each, in the background. If you use your own compose file, add `PRICES_FILE: /prices/prices.json` and the volume `./prices:/prices:ro` to the sidecar.
 

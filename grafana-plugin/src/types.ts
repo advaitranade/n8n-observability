@@ -291,6 +291,22 @@ export interface ComparisonPlan {
   variants: Array<Required<ComparisonVariant>>;
 }
 
+/** How the sidecar reads n8n (GET /api/polling): warnings when runs may be deleted from n8n before they are read. */
+export interface PollingStatus {
+  enabled: boolean;
+  n8n_configured: boolean;
+  interval_ms: number;
+  last_poll_at: number | null;
+  backlog: number;
+  n8n_oldest_run_at: number | null;
+  n8n_keeps_ms: number | null;
+  warnings: Array<{
+    code: 'deleted_before_read' | 'short_retention' | 'behind' | 'rate_limited' | 'poll_failed';
+    message: string;
+    at: number;
+  }>;
+}
+
 /** A cost in short. cost null: no model of it has a price set. */
 export interface CostBrief {
   cost: number | null;

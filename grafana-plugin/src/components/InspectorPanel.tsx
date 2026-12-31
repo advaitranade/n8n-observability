@@ -43,6 +43,7 @@ import type {
 import { ComparePanel, stepKey, type PickedStep } from './ComparePanel';
 import { CostValue, CostView } from './Cost';
 import { ExecutionDrawer } from './ExecutionDrawer';
+import { PollingWarnings } from './PollingWarnings';
 import { ESTIMATE_NOTE, TokenCount, tokenLabel } from './TokenCount';
 
 type Props = PanelProps<InspectorOptions>;
@@ -606,6 +607,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
           {groupError}
         </Alert>
       )}
+      <PollingWarnings client={client} refreshKey={requestKey} />
       {error && (
         <Alert severity="error" title="Telemetry sidecar request failed" className={styles.alert}>
           {error}
