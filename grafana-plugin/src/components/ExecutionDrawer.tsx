@@ -18,7 +18,8 @@ import {
 } from '@grafana/ui';
 import { SidecarError, type SidecarClient } from '../api';
 import { formatDuration, formatNumber, formatTimestamp, n8nLink, outcomeColor, replayableRequest, shortNodeType, statusColor } from '../format';
-import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, Review, WebhookPayload } from '../types';
+import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, ReplayStatus, Review, WebhookPayload } from '../types';
+import { ReplayBox } from './ReplayBox';
 import { ReviewBox } from './ReviewBox';
 import { ESTIMATE_NOTE, TokenCount } from './TokenCount';
 
@@ -104,6 +105,21 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
       });
     return () => ac.abort();
   }, [executionId, client]);
+  // Replay is off until the sidecar has the Replay webhook, its token and READ_TOKEN.
+  const [replayStatus, setReplayStatus] = useState<ReplayStatus | null>(null);
+  useEffect(() => {
+    const ac = new AbortController();
+    client
+      .replayStatus(ac.signal)
+      .then(setReplayStatus)
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted) {
+          setReplayStatus({ enabled: false, reason: `Replay is not available: ${e instanceof Error ? e.message : String(e)}`, providers: [], max_output_tokens: 0 });
+        }
+      });
+    return () => ac.abort();
+  }, [client]);
+
   const reviewKey = (node: string, runIndex: number) => `${node}\u0000${runIndex}`;
   const reviewFor = (node: string, runIndex: number) => reviews?.items.find((r) => reviewKey(r.node_name, r.run_index) === reviewKey(node, runIndex));
   const onReviewChange = (node: string, runIndex: number) => (saved: Review | null) =>
@@ -291,6 +307,7 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                     onChange={onReviewChange(n.name, n.run_index)}
                   />
                 )}
+                {executionId && <ReplayBox executionId={executionId} nodeName={n.name} runIndex={n.run_index} status={replayStatus} client={client} />}
               </div>
             ))}
           </>
@@ -321,6 +338,7 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                   client={client}
                   onChange={onReviewChange(r.node_name, r.run_index)}
                 />
+                <ReplayBox executionId={executionId} nodeName={r.node_name} runIndex={r.run_index} status={replayStatus} client={client} />
               </div>
             ))}
           </div>

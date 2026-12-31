@@ -1,4 +1,4 @@
-import type { ExecutionList, ExecutionQuery, Inspection, Review, ReviewInput, Stats, WebhookPayload } from './types';
+import type { ExecutionList, ExecutionQuery, Inspection, Replay, ReplayRequest, ReplaySource, ReplayStatus, Review, ReviewInput, Stats, WebhookPayload } from './types';
 
 export class SidecarError extends Error {
   constructor(
@@ -55,7 +55,7 @@ export class SidecarClient {
     return this.request('PUT', '/api/error-groups/state', { error_signature: errorSignature, failed_node: failedNode, fixed });
   }
 
-  private async request<T>(method: 'GET' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (this.opts.readToken) {
       headers['X-Read-Token'] = this.opts.readToken;
@@ -114,6 +114,29 @@ export class SidecarClient {
 
   async deleteReview(executionId: string, nodeName: string, runIndex: number): Promise<void> {
     await this.request('DELETE', `/api/executions/${encodeURIComponent(executionId)}/reviews${buildQueryString({ node_name: nodeName, run_index: runIndex })}`);
+  }
+
+  /** Whether replay is set up on the sidecar, and why not. */
+  replayStatus(signal?: AbortSignal): Promise<ReplayStatus> {
+    return this.get('/api/replay/status', signal);
+  }
+
+  /** The prompt, model and tools of one AI step, to fill the replay form. */
+  replaySource(executionId: string, nodeName: string, runIndex: number, signal?: AbortSignal): Promise<ReplaySource> {
+    return this.get(`/api/executions/${encodeURIComponent(executionId)}/replay-source${buildQueryString({ node_name: nodeName, run_index: runIndex })}`, signal);
+  }
+
+  /** Sends the prompt to the model once, through the Telescope Replay webhook (one model call, no tools). */
+  replay(req: ReplayRequest): Promise<Replay> {
+    return this.request('POST', '/api/replay', req);
+  }
+
+  async replays(executionId: string, nodeName: string, runIndex: number, signal?: AbortSignal): Promise<Replay[]> {
+    const res = await this.get<{ items?: Replay[] }>(
+      `/api/executions/${encodeURIComponent(executionId)}/replays${buildQueryString({ node_name: nodeName, run_index: runIndex })}`,
+      signal
+    );
+    return Array.isArray(res.items) ? res.items : [];
   }
 
   /** The stored webhook request of an execution, or null when none was captured. */

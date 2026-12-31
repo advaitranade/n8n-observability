@@ -220,6 +220,38 @@ export interface Review {
   updated_at: number;
 }
 
+/** One AI step sent again to a model through the Telescope Replay webhook. Prompts and answers are saved masked. */
+export interface Replay {
+  id: string;
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  /** n8n: the prompt came from n8n's copy of the run. masked_copy: from the masked copy saved with a review. */
+  source: 'n8n' | 'masked_copy';
+  provider: string;
+  model: string;
+  /** The model the provider says answered, when it differs or is more precise. */
+  answer_model: string | null;
+  system_prompt: string | null;
+  user_prompt: string | null;
+  /** The prompts were changed before the replay. */
+  edited: boolean;
+  answer: string | null;
+  error: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  duration_ms: number | null;
+  original_model: string | null;
+  original_answer: string | null;
+  /** Tools the original step could call; the replay called none. */
+  original_tools: string[];
+  created_at: number;
+}
+
+export type ReplayInput = Omit<Replay, 'id' | 'created_at'>;
+
 export type ReviewInput = Pick<Review, 'execution_id' | 'node_name' | 'run_index' | 'verdict' | 'corrected_answer' | 'note' | 'prompt' | 'answer' | 'model'>;
 
 export interface Stats {

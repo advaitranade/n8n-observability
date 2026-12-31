@@ -65,6 +65,14 @@ export interface Config {
   missedRunPollMs: number;
   /** How far back the first poll after startup looks (MISSED_RUN_LOOKBACK_HOURS). */
   missedRunLookbackMs: number;
+  /** The Telescope Replay webhook in n8n (REPLAY_WEBHOOK_URL). Replay is off until it, REPLAY_WEBHOOK_TOKEN and READ_TOKEN are set. */
+  replayWebhookUrl?: string;
+  /** Sent as X-Replay-Token; the webhook's Header Auth credential checks it (REPLAY_WEBHOOK_TOKEN). */
+  replayWebhookToken?: string;
+  /** How long one replayed model call may take (REPLAY_TIMEOUT_SECONDS, default 120). */
+  replayTimeoutMs: number;
+  /** Longest answer a replay asks the model for, in tokens (REPLAY_MAX_OUTPUT_TOKENS, default 2048). */
+  replayMaxOutputTokens: number;
   logLevel: string;
 }
 
@@ -134,6 +142,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     tracesEnabled: !/^(0|false|no|off)$/i.test(env.TRACES_ENABLED ?? ''),
     missedRunPollMs: Math.max(0, int(env.MISSED_RUN_POLL_SECONDS, 300)) * 1000,
     missedRunLookbackMs: Math.max(1, int(env.MISSED_RUN_LOOKBACK_HOURS, 24)) * 3_600_000,
+    replayWebhookUrl: httpUrl(env.REPLAY_WEBHOOK_URL, 'REPLAY_WEBHOOK_URL'),
+    replayWebhookToken: env.REPLAY_WEBHOOK_TOKEN || undefined,
+    replayTimeoutMs: Math.max(1, int(env.REPLAY_TIMEOUT_SECONDS, 120)) * 1000,
+    replayMaxOutputTokens: Math.max(1, int(env.REPLAY_MAX_OUTPUT_TOKENS, 2048)),
     logLevel: env.LOG_LEVEL || 'info',
   };
+}
+
+/** Why replay is off, or null when it is on: it needs the Replay webhook, its token, and READ_TOKEN (replays cost money). */
+export function replayDisabledReason(c: Pick<Config, 'replayWebhookUrl' | 'replayWebhookToken' | 'readToken'>): string | null {
+  const missing = [
+    c.replayWebhookUrl ? null : 'REPLAY_WEBHOOK_URL',
+    c.replayWebhookToken ? null : 'REPLAY_WEBHOOK_TOKEN',
+    c.readToken ? null : 'READ_TOKEN',
+  ].filter((x): x is string => x !== null);
+  return missing.length ? `Replay is off: set ${missing.join(', ')} on the sidecar.` : null;
 }

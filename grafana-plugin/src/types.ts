@@ -198,6 +198,72 @@ export interface Review {
   updated_at: number;
 }
 
+/** Whether replay is set up on the sidecar (GET /api/replay/status). */
+export interface ReplayStatus {
+  enabled: boolean;
+  /** Why it is off, e.g. "Replay is off: set REPLAY_WEBHOOK_URL on the sidecar." */
+  reason: string | null;
+  providers: string[];
+  max_output_tokens: number;
+}
+
+/** The prompt of one AI step, ready to replay (GET /api/executions/:id/replay-source). */
+export interface ReplaySource {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  /** n8n: n8n's copy of the run. masked_copy: the masked copy saved with a review (n8n no longer has the run). */
+  source: 'n8n' | 'masked_copy';
+  provider: string | null;
+  model: string | null;
+  system_prompt: string;
+  user_prompt: string;
+  original_answer: string | null;
+  /** Tools the original step could call; a replay calls none. */
+  original_tools: string[];
+  notes: string[];
+}
+
+/** One replay: the step's prompt sent again to a model, with no tools. Saved prompts and answers are masked. */
+export interface Replay {
+  id: string;
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  workflow_id: string | null;
+  workflow_name: string | null;
+  source: 'n8n' | 'masked_copy';
+  provider: string;
+  model: string;
+  answer_model: string | null;
+  system_prompt: string | null;
+  user_prompt: string | null;
+  edited: boolean;
+  answer: string | null;
+  error: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  duration_ms: number | null;
+  original_model: string | null;
+  original_answer: string | null;
+  original_tools: string[];
+  created_at: number;
+  /** Only on the answer to POST /api/replay. */
+  notes?: string[];
+}
+
+export interface ReplayRequest {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+  provider: string;
+  model: string;
+  system_prompt: string;
+  user_prompt: string;
+}
+
 export interface ReviewInput {
   node_name: string;
   run_index: number;

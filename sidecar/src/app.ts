@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { Alerter } from './alerts.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
-import type { Config } from './config.js';
+import { replayDisabledReason, type Config } from './config.js';
 import type { Store } from './db/index.js';
 import { Enricher } from './enricher.js';
 import { inspectExecution } from './inspector.js';
@@ -12,7 +12,8 @@ import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime 
 import { MAX_TRACE_BODY_BYTES, decodeTraceRequest } from './otlp.js';
 import { groupSpans, traceEvent, traceModeOf } from './traces.js';
 import type { ExecutionRow, TelemetryEvent } from './types.js';
-import { HelperRunFilter, WorkflowCatalog } from './workflows.js';
+import { HelperRunFilter, REPLAY_PATH, WorkflowCatalog, webhookPathOf } from './workflows.js';
+import { REPLAY_PROVIDERS, callReplayWebhook, sourceFromInspection, sourceFromReview, type ReplayProvider, type ReplaySource } from './replay.js';
 
 export interface AppDeps {
   config: Config;
@@ -24,6 +25,8 @@ export interface AppDeps {
   alertPollMs?: number;
   /** For tests: how soon helper workflows are checked again while n8n is unreachable. */
   helperRetryMs?: number;
+  /** For tests: how the Replay webhook is called. */
+  replayFetch?: typeof fetch;
 }
 
 const MAX_BATCH = 500;
@@ -114,6 +117,28 @@ const reviewBodySchema = {
 
 const textOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
 
+const stepQuerySchema = {
+  type: 'object',
+  required: ['node_name', 'run_index'],
+  properties: { node_name: { type: 'string', minLength: 1, maxLength: 512 }, run_index: { type: 'integer', minimum: 0, maximum: 100000 } },
+} as const;
+
+const replayBodySchema = {
+  type: 'object',
+  required: ['execution_id', 'node_name', 'run_index'],
+  additionalProperties: false,
+  properties: {
+    execution_id: { type: 'string', minLength: 1, maxLength: 64 },
+    node_name: { type: 'string', minLength: 1, maxLength: 512 },
+    run_index: { type: 'integer', minimum: 0, maximum: 100000 },
+    // Edited in the drawer; the original's are used when left out.
+    provider: { type: 'string', enum: [...REPLAY_PROVIDERS] },
+    model: { type: 'string', minLength: 1, maxLength: 200 },
+    system_prompt: { type: 'string', maxLength: 200000 },
+    user_prompt: { type: 'string', maxLength: 200000 },
+  },
+} as const;
+
 const ingestBodySchema = {
   anyOf: [
     { type: 'object' },
@@ -134,7 +159,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     trustProxy: true,
   });
 
-  const catalog = new WorkflowCatalog(n8n, config.telemetryWorkflows);
+  const replayPaths = [...new Set([REPLAY_PATH, webhookPathOf(config.replayWebhookUrl)].filter((p): p is string => p !== null))];
+  const catalog = new WorkflowCatalog(n8n, config.telemetryWorkflows, undefined, replayPaths);
   const helperRuns = new HelperRunFilter(catalog, store, app.log, { enabled: n8n.configured, retryMs: deps.helperRetryMs });
   const enricher = new Enricher(store, n8n, {
       delayMs: config.enrichDelayMs,
@@ -255,6 +281,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       daily_totals: 'GET /api/stats/daily?from=&to=&workflow=',
       n8n_execution: 'GET /api/n8n/execution/:executionId',
       reviews: 'GET|PUT|DELETE /api/executions/:executionId/reviews',
+      replay_status: 'GET /api/replay/status',
+      replay_source: 'GET /api/executions/:executionId/replay-source?node_name=&run_index=',
+      replay: 'POST /api/replay (one model call through the Telescope Replay webhook; needs READ_TOKEN)',
+      replays: 'GET /api/executions/:executionId/replays?node_name=&run_index=',
       error_group_state: 'GET|PUT /api/error-groups/state',
     },
   }));
@@ -276,8 +306,23 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(async (ingest) => {
     ingest.addHook('onRequest', requireToken(config.ingestToken, 'x-ingest-token'));
 
-    const handle = async (events: TelemetryEvent[]) => {
+    // Runs of the Telescope Replay workflow are not results: an error workflow may still report them. Skipped
+    // by name, and by what the workflow is once a Replay webhook is set up.
+    const isReplayRun = async (ev: TelemetryEvent): Promise<boolean> => {
+      if (ev.workflow_name && /^telescope replay$/i.test(ev.workflow_name.trim())) {
+        return true;
+      }
+      return Boolean(ev.workflow_id && config.replayWebhookUrl && n8n.configured && (await catalog.get(ev.workflow_id)).kind?.replay);
+    };
+
+    const handle = async (all: TelemetryEvent[]) => {
       const rows: ExecutionRow[] = [];
+      const events: TelemetryEvent[] = [];
+      for (const ev of all) {
+        if (!(await isReplayRun(ev))) {
+          events.push(ev);
+        }
+      }
       for (const ev of events) {
         const row = await store.upsert(ev);
         rows.push(row);
@@ -449,7 +494,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         workflow,
         n8nUrl: n8nExecutionUrl(config.n8nPublicUrl, workflowId, id),
       });
-      return { execution, inspection };
+      return { execution, inspection, workflow: (execution.workflowData as Record<string, unknown> | undefined) ?? workflow };
     };
 
     // Server-side proxy: the n8n API key never leaves this process.
@@ -585,6 +630,123 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         return { deleted };
       }
     );
+
+    // ------------------------------------------------------------ replay (costs money: needs READ_TOKEN)
+    // One AI step's prompt sent again, through the Telescope Replay webhook: one model call, no tools, never the workflow.
+    api.get('/api/replay/status', async () => {
+      const reason = replayDisabledReason(config);
+      return { enabled: reason === null, reason, providers: REPLAY_PROVIDERS, max_output_tokens: config.replayMaxOutputTokens };
+    });
+
+    /** The prompt of one AI step: n8n's copy when it still has the run, else the masked copy saved with a review. */
+    const replaySource = async (id: string, nodeName: string, runIndex: number): Promise<ReplaySource | null> => {
+      if (!SAFE_ID.test(id)) {
+        throw new ValidationError('Invalid execution id');
+      }
+      let unavailable: 'gone' | 'unreachable' = 'gone';
+      if (n8n.configured) {
+        try {
+          const { inspection, workflow } = await loadInspection(id);
+          const src = sourceFromInspection(inspection, workflow, nodeName, runIndex);
+          if (src) {
+            src.workflow_name = src.workflow_name ?? (await store.getByExecutionId(id))?.workflow_name ?? null;
+            return src;
+          }
+        } catch (err) {
+          if (!(err instanceof UpstreamError)) {
+            throw err;
+          }
+          unavailable = err.upstreamStatus === 404 ? 'gone' : 'unreachable';
+        }
+      }
+      const review = (await store.reviews(id)).find((r) => r.node_name === nodeName && r.run_index === runIndex);
+      if (!review?.prompt) {
+        return null;
+      }
+      const src = sourceFromReview(review);
+      if (unavailable === 'unreachable' && n8n.configured) {
+        src.notes[0] = src.notes[0]!.replace('n8n no longer has this run', 'n8n cannot be reached right now');
+      }
+      return src;
+    };
+
+    const noSource = (reply: FastifyReply) =>
+      reply.code(404).send({
+        error: 'not_found',
+        message: 'No AI prompt to replay at this step: n8n does not have it, and no review saved a copy of it',
+      });
+
+    api.get('/api/executions/:id/replay-source', { schema: { querystring: stepQuerySchema } }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const q = req.query as { node_name: string; run_index: number };
+      return (await replaySource(id, q.node_name, q.run_index)) ?? noSource(reply);
+    });
+
+    api.get('/api/executions/:id/replays', { schema: { querystring: { type: 'object', properties: stepQuerySchema.properties } } }, async (req) => {
+      const { id } = req.params as { id: string };
+      if (!SAFE_ID.test(id)) {
+        throw new ValidationError('Invalid execution id');
+      }
+      const q = req.query as { node_name?: string; run_index?: number };
+      if ((q.node_name === undefined) !== (q.run_index === undefined)) {
+        throw new ValidationError('Give both node_name and run_index, or neither');
+      }
+      return { items: await store.replays(id, q.node_name !== undefined ? { node_name: q.node_name, run_index: q.run_index! } : undefined) };
+    });
+
+    api.post('/api/replay', { schema: { body: replayBodySchema } }, async (req, reply) => {
+      const reason = replayDisabledReason(config);
+      if (reason !== null) {
+        return reply.code(409).send({ error: 'replay_off', message: reason });
+      }
+      const b = req.body as { execution_id: string; node_name: string; run_index: number; provider?: ReplayProvider; model?: string; system_prompt?: string; user_prompt?: string };
+      const src = await replaySource(b.execution_id, b.node_name, b.run_index);
+      if (!src) {
+        return noSource(reply);
+      }
+      const provider = b.provider ?? src.provider;
+      const model = b.model?.trim() || src.model;
+      if (!provider) {
+        throw new ValidationError(`Pick the provider of model "${model ?? '?'}": ${REPLAY_PROVIDERS.join(' or ')}`);
+      }
+      if (!model) {
+        throw new ValidationError('Give the model to replay with');
+      }
+      const system_prompt = b.system_prompt ?? src.system_prompt;
+      const user_prompt = b.user_prompt ?? src.user_prompt;
+      if (!user_prompt.trim()) {
+        throw new ValidationError('The user prompt is empty: there is nothing to replay');
+      }
+      const answer = await callReplayWebhook(
+        { url: config.replayWebhookUrl!, token: config.replayWebhookToken!, timeoutMs: config.replayTimeoutMs, fetchImpl: deps.replayFetch },
+        { provider, model, system_prompt, user_prompt, max_output_tokens: config.replayMaxOutputTokens }
+      );
+      const saved = await store.saveReplay({
+        execution_id: src.execution_id,
+        node_name: src.node_name,
+        run_index: src.run_index,
+        workflow_id: src.workflow_id,
+        workflow_name: src.workflow_name,
+        source: src.source,
+        provider,
+        model,
+        answer_model: answer.model && answer.model !== model ? answer.model : null,
+        system_prompt,
+        user_prompt,
+        edited: system_prompt !== src.system_prompt || user_prompt !== src.user_prompt || model !== src.model,
+        answer: answer.answer,
+        error: answer.error,
+        input_tokens: answer.input_tokens,
+        output_tokens: answer.output_tokens,
+        duration_ms: answer.duration_ms,
+        original_model: src.model,
+        original_answer: src.original_answer,
+        original_tools: src.original_tools,
+      });
+      req.log.info({ replay: saved.id, execution_id: saved.execution_id, provider, model, ok: answer.error === null }, 'replayed an AI step');
+      // the answer as the model gave it; the saved copy is masked
+      return { ...saved, system_prompt, user_prompt, answer: answer.answer, notes: src.notes };
+    });
   });
 
   return app;

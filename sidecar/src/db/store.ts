@@ -2,7 +2,8 @@ import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths 
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import { maskText } from '../privacy.js';
-import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
+import { randomUUID } from 'node:crypto';
+import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Replay, ReplayInput, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
 
@@ -77,6 +78,10 @@ export interface Store {
   saveReview(r: ReviewInput): Promise<Review | null>;
   reviews(executionId: string): Promise<Review[]>;
   deleteReviews(executionId: string, node?: { node_name: string; run_index: number }): Promise<number>;
+  /** Saves a replay, with its prompts and answers masked. */
+  saveReplay(r: ReplayInput): Promise<Replay>;
+  /** Replays of a run, newest first; of one AI step when node is given. */
+  replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
   dueAlerts(now?: number): Promise<DueAlert[]>;
@@ -268,6 +273,32 @@ function ddl(dialect: Dialect): string[] {
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (execution_id, node_name, run_index)
     )`,
+    // Replays of AI steps (Telescope Replay webhook). Their own table: they are never runs and never in stats.
+    `CREATE TABLE IF NOT EXISTS replays (
+      id TEXT PRIMARY KEY,
+      execution_id TEXT NOT NULL,
+      node_name TEXT NOT NULL,
+      run_index INTEGER NOT NULL,
+      workflow_id TEXT,
+      workflow_name TEXT,
+      source TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      answer_model TEXT,
+      system_prompt TEXT,
+      user_prompt TEXT,
+      edited INTEGER NOT NULL DEFAULT 0,
+      answer TEXT,
+      error TEXT,
+      input_tokens INTEGER,
+      output_tokens INTEGER,
+      duration_ms INTEGER,
+      original_model TEXT,
+      original_answer TEXT,
+      original_tools TEXT,
+      created_at BIGINT NOT NULL
+    )`,
+    'CREATE INDEX IF NOT EXISTS ix_replays_step ON replays (execution_id, node_name, run_index, created_at)',
     // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
     `CREATE TABLE IF NOT EXISTS error_group_state (
       error_signature TEXT NOT NULL,
@@ -562,6 +593,43 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
     params.push(...cols.map(() => like));
   }
   return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+
+function replayRow(r: Record<string, unknown>): Replay {
+  let tools: string[] = [];
+  try {
+    const t = JSON.parse(String(r.original_tools ?? '[]'));
+    tools = Array.isArray(t) ? t.map(String) : [];
+  } catch {
+    tools = [];
+  }
+  return {
+    id: String(r.id),
+    execution_id: String(r.execution_id),
+    node_name: String(r.node_name),
+    run_index: Number(r.run_index),
+    workflow_id: strOrNull(r.workflow_id),
+    workflow_name: strOrNull(r.workflow_name),
+    source: r.source === 'masked_copy' ? 'masked_copy' : 'n8n',
+    provider: String(r.provider),
+    model: String(r.model),
+    answer_model: strOrNull(r.answer_model),
+    system_prompt: strOrNull(r.system_prompt),
+    user_prompt: strOrNull(r.user_prompt),
+    edited: Number(r.edited) === 1,
+    answer: strOrNull(r.answer),
+    error: strOrNull(r.error),
+    input_tokens: numOrNull(r.input_tokens),
+    output_tokens: numOrNull(r.output_tokens),
+    duration_ms: numOrNull(r.duration_ms),
+    original_model: strOrNull(r.original_model),
+    original_answer: strOrNull(r.original_answer),
+    original_tools: tools,
+    created_at: Number(r.created_at),
+  };
 }
 
 export class SqlStore implements Store {
@@ -1397,6 +1465,8 @@ export class SqlStore implements Store {
          AND (started_at IS NULL OR started_at < ?)`,
       [olderThanTs]
     );
+    // replays follow the same retention, by when they were made
+    await this.db.query('DELETE FROM replays WHERE created_at < ?', [olderThanTs]);
     return rows.length;
   }
 
@@ -1498,6 +1568,39 @@ export class SqlStore implements Store {
       created_at: Number(r.created_at),
       updated_at: Number(r.updated_at),
     }));
+  }
+
+  async saveReplay(input: ReplayInput): Promise<Replay> {
+    const mask = (s: string | null) => maskText(s, this.maskFields);
+    const r: Replay = {
+      ...input,
+      id: randomUUID(),
+      created_at: Date.now(),
+      system_prompt: mask(input.system_prompt),
+      user_prompt: mask(input.user_prompt),
+      answer: mask(input.answer),
+      original_answer: mask(input.original_answer),
+      error: mask(input.error),
+    };
+    await this.db.query(
+      `INSERT INTO replays (id, execution_id, node_name, run_index, workflow_id, workflow_name, source, provider, model, answer_model, system_prompt,
+         user_prompt, edited, answer, error, input_tokens, output_tokens, duration_ms, original_model, original_answer, original_tools, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [r.id, r.execution_id, r.node_name, r.run_index, r.workflow_id, r.workflow_name, r.source, r.provider, r.model, r.answer_model, r.system_prompt,
+        r.user_prompt, r.edited ? 1 : 0, r.answer, r.error, r.input_tokens, r.output_tokens, r.duration_ms, r.original_model, r.original_answer,
+        JSON.stringify(r.original_tools), r.created_at]
+    );
+    return r;
+  }
+
+  async replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]> {
+    const rows = node
+      ? await this.db.query<Record<string, unknown>>(
+          'SELECT * FROM replays WHERE execution_id = ? AND node_name = ? AND run_index = ? ORDER BY created_at DESC LIMIT 200',
+          [executionId, node.node_name, node.run_index]
+        )
+      : await this.db.query<Record<string, unknown>>('SELECT * FROM replays WHERE execution_id = ? ORDER BY created_at DESC LIMIT 200', [executionId]);
+    return rows.map(replayRow);
   }
 
   /** Deletes one review, or every review of the run when no node is given. Returns how many were deleted. */

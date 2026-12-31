@@ -14,6 +14,33 @@ export interface WorkflowKind {
   telemetry: boolean;
   /** Started only by an Error Trigger (a workflow with other triggers too is a normal workflow). */
   errorWorkflow: boolean;
+  /** The Telescope Replay workflow: a webhook at the replay path (telescope-replay, or the one in REPLAY_WEBHOOK_URL). */
+  replay: boolean;
+}
+
+/** Webhook path of the Telescope Replay template. */
+export const REPLAY_PATH = 'telescope-replay';
+
+/** The webhook path in an n8n production or test webhook URL (`.../webhook/<path>`), lower case. */
+export function webhookPathOf(url: string | undefined): string | null {
+  if (!url) {
+    return null;
+  }
+  try {
+    const m = /\/webhook(?:-test)?\/(.+?)\/*$/.exec(new URL(url).pathname);
+    return m ? decodeURIComponent(m[1]!).toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function isReplayWebhook(node: Obj, paths: string[]): boolean {
+  if (!/\.webhook$/i.test(String(node.type ?? ''))) {
+    return false;
+  }
+  const raw = isObj(node.parameters) && typeof node.parameters.path === 'string' ? node.parameters.path : '';
+  const path = raw.replace(/^\/+|\/+$/g, '').toLowerCase();
+  return path !== '' && paths.includes(path);
 }
 
 export const nodesOf = (wf: unknown): Obj[] => (isObj(wf) ? arr(wf.nodes).filter(isObj) : []);
@@ -23,7 +50,7 @@ function isIngestRequest(node: Obj): boolean {
 }
 
 /** Telemetry and error workflows are plumbing: their runs are not imported and calls to them are not results. */
-export function classifyWorkflow(wf: unknown, telemetryWorkflows: string[] = []): WorkflowKind {
+export function classifyWorkflow(wf: unknown, telemetryWorkflows: string[] = [], replayPaths: string[] = [REPLAY_PATH]): WorkflowKind {
   const id = isObj(wf) && wf.id !== undefined && wf.id !== null ? String(wf.id) : null;
   const name = isObj(wf) && typeof wf.name === 'string' ? wf.name : null;
   const nodes = nodesOf(wf);
@@ -36,6 +63,7 @@ export function classifyWorkflow(wf: unknown, telemetryWorkflows: string[] = [])
     name,
     telemetry: listed || (subWorkflow && nodes.some(isIngestRequest)),
     errorWorkflow: triggers.length > 0 && triggers.every((t) => /\.errorTrigger$/i.test(t)),
+    replay: nodes.some((n) => isReplayWebhook(n, replayPaths)),
   };
 }
 
@@ -78,7 +106,8 @@ export class WorkflowCatalog {
   constructor(
     private readonly n8n: N8nClient,
     private readonly telemetryWorkflows: string[] = [],
-    private readonly ttlMs = 600_000
+    private readonly ttlMs = 600_000,
+    private readonly replayPaths: string[] = [REPLAY_PATH]
   ) {}
 
   async get(id: string): Promise<{ wf: Obj | null; kind: WorkflowKind | null }> {
@@ -96,7 +125,7 @@ export class WorkflowCatalog {
   }
 
   classify(wf: unknown): WorkflowKind {
-    return classifyWorkflow(wf, this.telemetryWorkflows);
+    return classifyWorkflow(wf, this.telemetryWorkflows, this.replayPaths);
   }
 
   /**
@@ -141,7 +170,8 @@ export class WorkflowCatalog {
   }
 }
 
-export const isHelperKind = (kind: WorkflowKind | null | undefined): boolean => Boolean(kind?.telemetry || kind?.errorWorkflow);
+/** Telemetry, error and replay workflows: their runs are not results, so they are not saved or counted. */
+export const isHelperKind = (kind: WorkflowKind | null | undefined): boolean => Boolean(kind?.telemetry || kind?.errorWorkflow || kind?.replay);
 
 interface HelperRunStore {
   traceOnlyWorkflowIds(): Promise<string[]>;

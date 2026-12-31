@@ -17,7 +17,7 @@ Not affiliated with n8n or Grafana Labs.
 | --- | --- |
 | `sidecar/` | Node.js + TypeScript + Fastify 5. Stores normalized execution telemetry and exposes the read API and the n8n proxy. |
 | `grafana-plugin/` | `@grafana/create-plugin` React panel **Telescope for n8n** (id `n8n-execution-inspector-panel`, unchanged so existing dashboards keep working). |
-| `n8n-templates/` | `global-error-workflow.json` and `log-run-telemetry.json`, both importable. |
+| `n8n-templates/` | Importable workflows: `global-error-workflow.json`, `log-run-telemetry.json`, `error-group-alert.json` (alerts) and `telescope-replay.json` (replay). |
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
 | `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |
 | `docker-compose.yml` | n8n, sidecar, Grafana, plus optional `postgres` and `build` profiles. |
@@ -94,6 +94,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
   - an **LLM** tab with prompt, response, model and prompt/response/reasoning/total tokens extracted from AI/LangChain nodes (`tokenUsage`, `tokenUsageEstimate`, OpenAI `usage`, …). See *Token counts* below
+  - **Replay** in the LLM tab: send one AI answer's prompt to a model again, with an editable prompt and model, and see the new answer, tokens and time next to the original (see *Replay*)
   - **reviews** in the LLM tab: mark each AI answer **Good** or **Bad**, and save a corrected answer and a note (see *Reviews*). The **Reviewed** filter in the toolbar lists reviewed runs, runs with a good or bad answer, or runs without a review; reviewed runs show a `good`, `bad`, `mixed` or `noted` badge
   - a **Webhook** tab with the incoming request that started the run (method, URL, headers, query, params, body) and a **Copy JSON** button, so the workflow can be re-tested with the same data. It is stored by the sidecar and still works after n8n has pruned the execution
   - a **Telemetry** tab with the stored record (metadata, stack trace, sources, correlation id and where it came from, which steps were empty, and whether the outcome tag was sent by the workflow or set by the sidecar). This tab still works after n8n has pruned the execution.
@@ -118,6 +119,10 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 | `GET` | `/api/executions/:id/reviews` | The run's reviews: `node_name`, `run_index`, `verdict` (`good`, `bad` or null), `corrected_answer`, `note`, and the saved (masked) `prompt`, `answer` and `model` |
 | `PUT` | `/api/executions/:id/reviews` | Saves the review of one AI answer: `node_name`, `run_index`, `verdict`, `corrected_answer`, `note` (at least one of the last three). The prompt and answer are copied from n8n; `prompt`, `answer` and `model` in the body are used only when n8n no longer has the run |
 | `DELETE` | `/api/executions/:id/reviews` | `node_name` and `run_index` delete one review; neither deletes all of the run's reviews |
+| `GET` | `/api/replay/status` | `enabled`, and the `reason` when replay is off (`REPLAY_WEBHOOK_URL`, `REPLAY_WEBHOOK_TOKEN` or `READ_TOKEN` missing) |
+| `GET` | `/api/executions/:id/replay-source?node_name=&run_index=` | The AI step's `system_prompt`, `user_prompt`, `model`, `provider`, `original_answer`, `original_tools` and `source` (`n8n`, or `masked_copy` from a review when n8n no longer has the run), with `notes` to show |
+| `POST` | `/api/replay` | `execution_id`, `node_name`, `run_index`, and optionally an edited `provider`, `model`, `system_prompt`, `user_prompt`. **One model call** through the Telescope Replay webhook, with no tools. Returns the `answer`, `input_tokens`, `output_tokens`, `duration_ms` or `error`, and saves the replay masked. `409` while replay is off |
+| `GET` | `/api/executions/:id/replays?node_name=&run_index=` | Saved replays (masked), newest first |
 | `GET` | `/api/error-groups/state` | Every error group's `status` (`open`/`fixed`), `fixed_at`, first and last seen, and alert state; `alerts` says whether alerts are on |
 | `PUT` | `/api/error-groups/state` | `error_signature`, `failed_node`, `fixed` (true: mark fixed; false: open again, no alert) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
@@ -133,6 +138,21 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 - the values of the extra field names you list in `MASK_FIELDS`, for example `MASK_FIELDS=customer_name,address,date_of_birth`. Names match whole and regardless of case; an unquoted value is masked up to the next comma, semicolon, bracket or line end.
 
 Masking is one way: the original text is never stored. `MASK_FIELDS` also masks those fields in captured webhook requests, on top of their usual credential masking. Requests and reviews saved before you set `MASK_FIELDS` are not changed. The drawer still shows live prompts from n8n unmasked; only what the sidecar saves is masked.
+
+**Replay.** The *Replay* button under each AI answer in the drawer sends that answer's prompt to a model once more, so you can try another model or a changed prompt on a real case. Only the AI step is replayed, never the workflow: the sidecar calls one n8n workflow, **Telescope Replay** (`n8n-templates/telescope-replay.json`), which is a webhook, one HTTP call to OpenAI or Anthropic with no tools, and a reply. It can't send an email, change Salesforce or NetSuite, call a tool or start another workflow, and a test checks that the template has no other nodes and that no `tools` are sent. The API keys stay in n8n's credentials; the sidecar and Grafana never see them.
+
+- **What is sent**: the system prompt and the user prompt (the step's other turns, if it was a conversation, are labelled in the user prompt), the model, and `REPLAY_MAX_OUTPUT_TOKENS`. For an agent they come from its model node's first call in that run. The form is filled with them and can be edited first.
+- **Tools**: if the original step could call tools (an agent with tools connected, or an answer that shows a tool call), the drawer says that the original could use them and the replay did not, since that alone can change the answer.
+- **When n8n no longer has the run**: the replay uses the copy saved with your review, which is masked. The drawer says so, and the masks are sent as they are. Without n8n's copy or a review there is nothing to replay.
+- **Saved**: every replay is saved in the sidecar's `replays` table, with its prompts and answers masked (see *Privacy*), and the drawer lists earlier ones. The answer you see right after a replay is the model's own text. Replays are never runs: they aren't in the executions table, stats, error groups or alerts. Runs of the Telescope Replay workflow itself are skipped like the telemetry and error workflows (missed-run check, traces, and an error workflow reporting them), and the template doesn't keep successful runs in n8n's history. Replays follow `RETENTION_DAYS`.
+- **Turning it on**: replay costs money, so it stays off until `REPLAY_WEBHOOK_URL`, `REPLAY_WEBHOOK_TOKEN` and `READ_TOKEN` are all set; every replay request needs the read token. Until then the button is disabled and says what is missing.
+  1. In n8n, import `n8n-templates/telescope-replay.json`.
+  2. On the *Replay request* webhook node, create a Header Auth credential with name `X-Replay-Token` and a long random value.
+  3. Attach your OpenAI credential to *OpenAI: one call, no tools*, and/or your Anthropic credential to *Anthropic: one call, no tools*. A branch without a credential answers with an error.
+  4. Publish (activate) the workflow.
+  5. In `.env`, set `REPLAY_WEBHOOK_URL=http://n8n:5678/webhook/telescope-replay`, `REPLAY_WEBHOOK_TOKEN` to the credential's value, and `READ_TOKEN`. Put the same read token in the panel's *Read token* option, then restart the sidecar.
+
+  The workflow is recognised by its webhook path (`telescope-replay`, or the path in `REPLAY_WEBHOOK_URL` if you changed it).
 
 **Alerts.** Set `ALERT_WEBHOOK_URL` to an n8n webhook (import `n8n-templates/error-group-alert.json`) and the sidecar POSTs to it once when an error group first appears (`error_group.new`), and once when a group marked fixed fails again (`error_group.returned`). Repeats of an open group never alert. Groups that exist when alerts are first turned on, or when the grouping rules change, are recorded as open without alerts. A failure that happened before the group was marked fixed, but was reported late, doesn't reopen it. Each alert waits `ALERT_DELAY_MS` (60 s) before it's sent. If in that time the failure moved to another group (its description arrived later) or turned out to be a manual or sub-workflow run, the alert is dropped. Pending alerts are stored in the database, so a restart doesn't lose them. A failed delivery is retried after 1, 2, 4 and 8 minutes, then given up. The body:
 
@@ -214,6 +234,10 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `MISSED_RUN_POLL_SECONDS` | `300` | How often to import finished runs that never reported (`0` disables it) |
 | `MISSED_RUN_LOOKBACK_HOURS` | `24` | How far back the first poll after startup looks |
 | `N8N_TIMEOUT_MS` | `15000` | |
+| `REPLAY_WEBHOOK_URL` | — | The Telescope Replay webhook, e.g. `http://n8n:5678/webhook/telescope-replay`. Replay is off until this, `REPLAY_WEBHOOK_TOKEN` and `READ_TOKEN` are set |
+| `REPLAY_WEBHOOK_TOKEN` | — | Sent as `X-Replay-Token`; the webhook's Header Auth credential checks it |
+| `REPLAY_TIMEOUT_SECONDS` | `120` | How long one replayed model call may take |
+| `REPLAY_MAX_OUTPUT_TOKENS` | `2048` | Longest answer a replay asks for |
 
 `docker-compose.yml` passes every variable above to the sidecar, and `.env.example` explains each one. A variable left empty or unset keeps the default, except `CORRELATION_ID_PATHS`: unset uses the default, and empty turns it off. A test fails if the sidecar reads a variable that compose does not pass.
 
@@ -256,6 +280,8 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 **Error groups with description and code (rules version 3).** On startup the sidecar adds the `error_code` column, then recalculates every stored signature with the run's error description, after the backups above (`signature_backup_v2`, and on SQLite `telemetry.db.bak-before-signatures-v3-<timestamp>`). Failures that shared a short message but had different descriptions become separate groups. Stored rows have no error code yet; codes are read for new failures.
 
 **n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
+
+**Replay.** On startup the sidecar adds the `replays` table; nothing existing changes.
 
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 

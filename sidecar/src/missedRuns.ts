@@ -3,7 +3,7 @@ import type { Store } from './db/index.js';
 import type { Enricher } from './enricher.js';
 import { UpstreamError, type N8nClient } from './n8n.js';
 import { normalizeN8nExecution } from './normalize.js';
-import type { WorkflowCatalog } from './workflows.js';
+import { isHelperKind, type WorkflowCatalog } from './workflows.js';
 
 /** Empty pages in a row after which paging stops, though n8n still sends a cursor. */
 const MAX_EMPTY_PAGES = 20;
@@ -171,7 +171,7 @@ export class MissedRunPoller {
     this.pending.delete(id);
     const workflowId = raw.workflowId !== undefined && raw.workflowId !== null ? String(raw.workflowId) : null;
     const kind = workflowId ? (await this.catalog.get(workflowId)).kind : null;
-    if (raw.mode === 'error' || kind?.telemetry || kind?.errorWorkflow) {
+    if (raw.mode === 'error' || isHelperKind(kind)) {
       result.skippedTelemetry++;
       return;
     }
