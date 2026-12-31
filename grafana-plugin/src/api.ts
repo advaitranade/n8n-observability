@@ -1,5 +1,8 @@
 import type {
   BlindItems,
+  ComparisonCost,
+  CostReport,
+  CostSummary,
   Comparison,
   ComparisonCase,
   ComparisonPlan,
@@ -221,6 +224,18 @@ export class SidecarClient {
 
   comparison(id: string, signal?: AbortSignal): Promise<Comparison> {
     return this.get(`/api/comparisons/${encodeURIComponent(id)}`, signal);
+  }
+
+  cost(q: Pick<ExecutionQuery, 'from' | 'to' | 'workflow'>, signal?: AbortSignal): Promise<CostReport> {
+    return this.get(`/api/cost${buildQueryString({ ...q })}`, signal);
+  }
+
+  executionCost(executionId: string, signal?: AbortSignal): Promise<CostSummary> {
+    return this.get(`/api/executions/${encodeURIComponent(executionId)}/cost`, signal);
+  }
+
+  comparisonCost(id: string, signal?: AbortSignal): Promise<ComparisonCost> {
+    return this.get(`/api/comparisons/${encodeURIComponent(id)}/cost`, signal);
   }
 
   score(id: string, signal?: AbortSignal): Promise<ComparisonScore> {

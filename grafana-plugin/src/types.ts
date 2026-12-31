@@ -1,4 +1,4 @@
-export type ViewMode = 'executions' | 'groups' | 'compare';
+export type ViewMode = 'executions' | 'groups' | 'compare' | 'cost';
 
 export interface InspectorOptions {
   /** URL of the telemetry sidecar as reachable from the *browser*. Supports dashboard variables. */
@@ -44,6 +44,8 @@ export interface ExecutionRow {
   token_count_estimated?: boolean | null;
   /** workflow (sent), derived (counted by the sidecar), trace (n8n's trace), none (no AI usage found). Absent on older sidecars. */
   token_count_source?: 'workflow' | 'derived' | 'trace' | 'none' | null;
+  /** The run's cost from the prices file (list rows only); null when it has no tokens per model. */
+  cost?: CostBrief | null;
   mode: string | null;
   execution_url: string | null;
   retry_of: string | null;
@@ -287,6 +289,66 @@ export interface ComparisonPlan {
     }
   >;
   variants: Array<Required<ComparisonVariant>>;
+}
+
+/** A cost in short. cost null: no model of it has a price set. */
+export interface CostBrief {
+  cost: number | null;
+  /** Some priced tokens are n8n estimates: shown with "~". */
+  estimated: boolean;
+  /** Every model has a price. */
+  complete: boolean;
+  currency: string;
+  unpriced_models: string[];
+}
+
+export interface ModelPrice {
+  model: string;
+  input_per_million: number;
+  output_per_million: number;
+}
+
+export interface CostLine {
+  model: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  calls: number;
+  estimated: boolean;
+  price: ModelPrice | null;
+  cost: number | null;
+}
+
+export interface CostSummary extends CostBrief {
+  lines: CostLine[];
+}
+
+export interface PriceFileState {
+  path: string | null;
+  loaded: boolean;
+  currency: string;
+  error: string | null;
+  prices: ModelPrice[];
+}
+
+export interface CostReport {
+  prices: PriceFileState;
+  total: CostBrief;
+  workflows: Array<
+    CostBrief & {
+      workflow_id: string | null;
+      workflow_name: string | null;
+      runs: number;
+      input_tokens: number;
+      output_tokens: number;
+    }
+  >;
+  models: CostLine[];
+}
+
+export interface ComparisonCost {
+  variants: Array<CostSummary & { label: string; model: string }>;
+  judge: CostSummary;
+  total: CostBrief;
 }
 
 export interface Tally {

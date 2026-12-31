@@ -84,6 +84,8 @@ describe('docker-compose.yml passes every sidecar setting', () => {
       CORRELATION_ID_PATHS: DEFAULT_CORRELATION_ID_PATHS,
       HIGH_TOKEN_THRESHOLD: '4000',
       LOG_LEVEL: 'info',
+      // the mounted prices folder (prices/prices.json); a missing file means no prices
+      PRICES_FILE: '/prices/prices.json',
     });
   });
 

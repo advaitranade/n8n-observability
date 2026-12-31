@@ -1,6 +1,7 @@
 import type { FastifyBaseLogger } from 'fastify';
 import type { Store } from './db/index.js';
 import { findEmptyResults, type ResultWorkflow } from './emptyResult.js';
+import { modelTokensOf } from './cost.js';
 import { hasTokenUsage, inspectExecution, tokenCountEstimated } from './inspector.js';
 import { UpstreamError, type N8nClient } from './n8n.js';
 import { errorEventFromExecution, normalizeN8nExecution } from './normalize.js';
@@ -191,6 +192,7 @@ export class Enricher {
         this.log?.info({ executionId }, 'execution data is over n8n\'s EXECUTIONS_DATA_MAX_DISPLAY_SIZE: not read');
         if (row && row.data_read_at === null) {
           await this.store.saveExecutionData(executionId, null);
+          await this.store.markModelTokensRead(executionId);
         }
         return result;
       }
@@ -218,6 +220,7 @@ export class Enricher {
         Object.assign(result, await this.checkTokens(executionId, row, full, wf));
       }
       if (row && row.data_read_at === null) {
+        await this.saveModelTokens(executionId, full, wf);
         result.waitMs = waitTimeOf(full, wf);
         await this.store.saveExecutionData(executionId, result.waitMs);
       }
@@ -319,6 +322,56 @@ export class Enricher {
     return saved ? { tokensEstimated: s.tokens_estimated, tokenCount: 'derived' } : { tokensEstimated: null, tokenCount: 'workflow' };
   }
 
+  /** Saves the run's input and output tokens per model, for cost. */
+  private async saveModelTokens(executionId: string, full: Obj, wf: Obj | null): Promise<number> {
+    const inspection = inspectExecution(full, { maxItemsPerNode: this.opts.maxItemsPerNode ?? 50, n8nUrl: null, workflow: wf });
+    const rows = modelTokensOf(inspection);
+    await this.store.saveModelTokens(executionId, rows, 'execution');
+    return rows.length;
+  }
+
+  /**
+   * Reads the tokens per model of stored runs that have tokens and were read before cost existed, once each.
+   * Runs n8n no longer has keep what their traces gave, and are not asked for again. Sequential; stops on close().
+   */
+  async backfillModelTokens(limit = 5000): Promise<{ checked: number; with_tokens: number; missing: number; failed: number }> {
+    const out = { checked: 0, with_tokens: 0, missing: 0, failed: 0 };
+    if (!this.n8n.configured) {
+      return out;
+    }
+    for (const row of await this.store.needingModelTokens(limit)) {
+      if (this.closed) {
+        break;
+      }
+      const id = row.execution_id!;
+      if (row.data_read_at === null) {
+        continue; // its first read saves them
+      }
+      try {
+        const full = await this.n8n.getExecution(id);
+        if (full.dataTooLargeToDisplay === true) {
+          await this.store.markModelTokensRead(id);
+          continue;
+        }
+        const workflowId = full.workflowId !== undefined && full.workflowId !== null ? String(full.workflowId) : null;
+        const wf = isObj(full.workflowData) ? full.workflowData : workflowId ? (await this.catalog.get(workflowId)).wf : null;
+        if ((await this.saveModelTokens(id, full, wf)) > 0) {
+          out.with_tokens++;
+        }
+        out.checked++;
+      } catch (err) {
+        if (err instanceof UpstreamError && err.statusCode === 404) {
+          await this.store.markModelTokensRead(id);
+          out.missing++;
+        } else {
+          out.failed++;
+          this.log?.warn({ executionId: id, err: err instanceof Error ? err.message : String(err) }, 'model token backfill skipped');
+        }
+      }
+    }
+    return out;
+  }
+
   /**
    * Reads the data of stored runs that n8n still has, once each (existing rows, and runs whose enrichment was lost
    * on a restart), for their token count and waiting time. Only those columns change: no empty-result check, no
@@ -345,6 +398,7 @@ export class Enricher {
             out.counted++;
           }
         }
+        await this.saveModelTokens(id, full, wf);
         const waitMs = waitTimeOf(full, wf);
         await this.store.saveExecutionData(id, waitMs);
         out.checked++;
@@ -357,6 +411,7 @@ export class Enricher {
             await this.store.saveDerivedTokens(id, null, false);
           }
           await this.store.saveExecutionData(id, null);
+          await this.store.markModelTokensRead(id);
           out.missing++;
         } else {
           out.failed++;

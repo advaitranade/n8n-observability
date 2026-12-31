@@ -1,3 +1,4 @@
+import type { ModelTokens } from '../cost.js';
 import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths } from '../correlation.js';
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
@@ -97,6 +98,11 @@ export interface Store {
   saveRating(r: Omit<Rating, 'created_at'>): Promise<void>;
   deleteRating(comparisonId: string, target: string, rater: Rating['rater']): Promise<void>;
   judgeProgress(id: string, update: { status: 'running' | 'done' | 'interrupted'; done: number; planned?: number; provider?: string; model?: string }): Promise<void>;
+  saveModelTokens(executionId: string, rows: ModelTokens[], source: 'execution' | 'trace'): Promise<void>;
+  markModelTokensRead(executionId: string): Promise<void>;
+  modelTokens(executionIds: string[]): Promise<Map<string, ModelTokens[]>>;
+  modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number }>>;
+  needingModelTokens(limit: number): Promise<ExecutionRow[]>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
   dueAlerts(now?: number): Promise<DueAlert[]>;
@@ -343,6 +349,16 @@ function ddl(dialect: Dialect): string[] {
       PRIMARY KEY (comparison_id, target, rater)
     )`,
     // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
+    `CREATE TABLE IF NOT EXISTS run_model_tokens (
+      execution_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      input_tokens BIGINT,
+      output_tokens BIGINT,
+      calls INTEGER NOT NULL,
+      estimated INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      PRIMARY KEY (execution_id, model)
+    )`,
     `CREATE TABLE IF NOT EXISTS error_group_state (
       error_signature TEXT NOT NULL,
       failed_node TEXT NOT NULL,
@@ -638,6 +654,16 @@ function buildWhere(f: Partial<ExecutionFilters>): Where {
   return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
+function modelTokensRow(r: Record<string, unknown>): ModelTokens {
+  return {
+    model: String(r.model),
+    input_tokens: numOrNull(r.input_tokens),
+    output_tokens: numOrNull(r.output_tokens),
+    calls: Number(r.calls ?? 0),
+    estimated: Number(r.estimated ?? 0) === 1,
+  };
+}
+
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 
@@ -742,6 +768,7 @@ export class SqlStore implements Store {
     await this.ensureColumn('executions', 'review_state', 'TEXT');
     await this.ensureColumn('executions', 'has_trace_event', 'INTEGER NOT NULL DEFAULT 0');
     await this.ensureColumn('executions', 'trace_json', 'TEXT');
+    await this.ensureColumn('executions', 'model_tokens_at', 'BIGINT');
     await this.ensureColumn('replays', 'comparison_id', 'TEXT');
     await this.ensureColumn('replays', 'variant_index', 'INTEGER');
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_replays_comparison ON replays (comparison_id, variant_index)');
@@ -1240,6 +1267,76 @@ export class SqlStore implements Store {
     return rows.map(toRow);
   }
 
+  /**
+   * Saves a run's input and output tokens per model. Tokens from the execution data replace any from traces;
+   * traces never replace the execution data's.
+   */
+  async saveModelTokens(executionId: string, rows: ModelTokens[], source: 'execution' | 'trace'): Promise<void> {
+    if (source === 'trace') {
+      const [had] = await this.db.query("SELECT 1 AS x FROM run_model_tokens WHERE execution_id = ? AND source = 'execution'", [executionId]);
+      const [read] = await this.db.query('SELECT 1 AS x FROM executions WHERE execution_id = ? AND model_tokens_at IS NOT NULL', [executionId]);
+      if (had || read || rows.length === 0) {
+        return;
+      }
+    }
+    await this.db.query('DELETE FROM run_model_tokens WHERE execution_id = ?', [executionId]);
+    for (const r of rows) {
+      await this.db.query(
+        'INSERT INTO run_model_tokens (execution_id, model, input_tokens, output_tokens, calls, estimated, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [executionId, r.model, r.input_tokens, r.output_tokens, r.calls, r.estimated ? 1 : 0, source]
+      );
+    }
+    if (source === 'execution') {
+      await this.db.query('UPDATE executions SET model_tokens_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
+    }
+  }
+
+  /** Marks a run whose execution data cannot give per-model tokens (n8n no longer has it): not asked for again. */
+  async markModelTokensRead(executionId: string): Promise<void> {
+    await this.db.query('UPDATE executions SET model_tokens_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
+  }
+
+  /** Tokens per model of some runs. */
+  async modelTokens(executionIds: string[]): Promise<Map<string, ModelTokens[]>> {
+    const out = new Map<string, ModelTokens[]>();
+    for (let i = 0; i < executionIds.length; i += 500) {
+      const chunk = executionIds.slice(i, i + 500);
+      const rows = await this.db.query(`SELECT * FROM run_model_tokens WHERE execution_id IN (${chunk.map(() => '?').join(', ')}) ORDER BY model`, chunk);
+      for (const r of rows) {
+        const id = String(r.execution_id);
+        out.set(id, [...(out.get(id) ?? []), modelTokensRow(r)]);
+      }
+    }
+    return out;
+  }
+
+  /** Tokens per workflow and model of the counted runs in a time range (manual test runs are left out, as in the stats). */
+  async modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number }>> {
+    const w = buildWhere({ from: range.from, to: range.to, workflow: range.workflow });
+    const rows = await this.db.query(
+      `SELECT COALESCE(e.workflow_id, '') AS workflow_id, MAX(e.workflow_name) AS workflow_name, t.model AS model,
+          SUM(t.input_tokens) AS input_tokens, SUM(t.output_tokens) AS output_tokens, SUM(t.calls) AS calls,
+          MAX(t.estimated) AS estimated, COUNT(DISTINCT e.execution_id) AS runs
+       FROM (SELECT * FROM executions ${w.sql ? w.sql + ' AND' : 'WHERE'} ${COUNTED_RUN}) e
+       JOIN run_model_tokens t ON t.execution_id = e.execution_id
+       GROUP BY COALESCE(e.workflow_id, ''), t.model`,
+      w.params
+    );
+    return rows.map((r) => ({ ...modelTokensRow(r), workflow_id: String(r.workflow_id), workflow_name: strOrNull(r.workflow_name), runs: Number(r.runs) }));
+  }
+
+  /** Finished runs with tokens (or not read yet) whose tokens per model were never read from their execution data. */
+  async needingModelTokens(limit: number): Promise<ExecutionRow[]> {
+    const rows = await this.db.query(
+      `SELECT * FROM executions
+       WHERE execution_id IS NOT NULL AND status NOT IN ('running', 'waiting', 'unknown') AND model_tokens_at IS NULL
+         AND ((token_count IS NOT NULL AND token_count > 0) OR data_read_at IS NULL)
+       ORDER BY ts DESC, id DESC LIMIT ?`,
+      [limit]
+    );
+    return rows.map(toRow);
+  }
+
   /** Records that the run's data was read: its waiting time (null when n8n no longer has the data). */
   async saveExecutionData(executionId: string, waitMs: number | null): Promise<void> {
     await this.db.query('UPDATE executions SET wait_ms = COALESCE(?, wait_ms), data_read_at = ?, updated_at = ? WHERE execution_id = ?', [
@@ -1551,6 +1648,7 @@ export class SqlStore implements Store {
       [olderThanTs]
     );
     // replays and comparisons follow the same retention, by when they were made
+    await this.db.query('DELETE FROM run_model_tokens WHERE NOT EXISTS (SELECT 1 FROM executions e WHERE e.execution_id = run_model_tokens.execution_id)');
     await this.db.query('DELETE FROM replays WHERE created_at < ?', [olderThanTs]);
     await this.db.query("DELETE FROM comparisons WHERE created_at < ? AND status <> 'running'", [olderThanTs]);
     await this.db.query('DELETE FROM comparison_ratings WHERE NOT EXISTS (SELECT 1 FROM comparisons c WHERE c.id = comparison_ratings.comparison_id)');

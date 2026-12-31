@@ -1,3 +1,4 @@
+import { UNKNOWN_MODEL, type ModelTokens } from './cost.js';
 import { errorSignature, normalizeStatus } from './normalize.js';
 import type { AttrValue, Attributes, OtlpSpan } from './otlp.js';
 import type { ExecutionRow, ExecutionStatus, TelemetryEvent, TraceNode, TraceSummary } from './types.js';
@@ -169,6 +170,23 @@ export function groupSpans(spans: OtlpSpan[]): TraceBatch {
  * call span was sent, the totals n8n puts on AI Agent spans. Null when any call reported no usage, so the
  * sidecar can count the run from its execution data instead.
  */
+/** Input and output tokens per model from a run's node spans (the same calls as traceTokens counts). */
+export function traceModelTokens(nodes: TraceNode[]): ModelTokens[] {
+  const pick = (op: string) => nodes.filter((n) => n.operation === op && (n.input_tokens !== null || n.output_tokens !== null || n.usage_reported === false));
+  const calls = pick('chat').length ? pick('chat') : pick('invoke_agent');
+  const by = new Map<string, ModelTokens>();
+  for (const n of calls) {
+    const model = n.model?.trim() || UNKNOWN_MODEL;
+    const m = by.get(model) ?? { model, input_tokens: null, output_tokens: null, calls: 0, estimated: false };
+    m.input_tokens = n.input_tokens === null ? m.input_tokens : (m.input_tokens ?? 0) + n.input_tokens;
+    m.output_tokens = n.output_tokens === null ? m.output_tokens : (m.output_tokens ?? 0) + n.output_tokens;
+    m.calls++;
+    m.estimated ||= n.usage_reported === false;
+    by.set(model, m);
+  }
+  return [...by.values()];
+}
+
 export function traceTokens(nodes: TraceNode[]): number | null {
   const pick = (op: string) => nodes.filter((n) => n.operation === op && (n.input_tokens !== null || n.output_tokens !== null || n.usage_reported === false));
   const calls = pick('chat').length ? pick('chat') : pick('invoke_agent');

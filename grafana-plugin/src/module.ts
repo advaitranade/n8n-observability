@@ -35,6 +35,7 @@ export const plugin = new PanelPlugin<InspectorOptions>(InspectorPanel).setNoPad
           { value: 'executions', label: 'Executions' },
           { value: 'groups', label: 'Error groups' },
           { value: 'compare', label: 'Compare' },
+          { value: 'cost', label: 'Cost' },
         ],
       },
       category: ['Display'],

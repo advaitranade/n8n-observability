@@ -39,6 +39,7 @@ import type {
 } from '../types';
 import type { PickedStep } from './ComparePanel';
 import { ReplayBox } from './ReplayBox';
+import { RunCost } from './Cost';
 import { ReviewBox } from './ReviewBox';
 import { ESTIMATE_NOTE, TokenCount } from './TokenCount';
 
@@ -535,6 +536,8 @@ export const ExecutionDrawer: React.FC<Props> = ({
                   testId="telemetry-tokens"
                 />
               </dd>
+              <dt>Cost</dt>
+              <dd>{row.execution_id ? <RunCost client={client} executionId={row.execution_id} /> : '—'}</dd>
               <dt>Mode</dt>
               <dd>{row.mode ?? '—'}</dd>
               <dt>Retry of</dt>

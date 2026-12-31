@@ -18,6 +18,7 @@ Not affiliated with n8n or Grafana Labs.
 | `sidecar/` | Node.js + TypeScript + Fastify 5. Stores normalized execution telemetry and exposes the read API and the n8n proxy. |
 | `grafana-plugin/` | `@grafana/create-plugin` React panel **Telescope for n8n** (id `n8n-execution-inspector-panel`, unchanged so existing dashboards keep working). |
 | `n8n-templates/` | Importable workflows: `global-error-workflow.json`, `log-run-telemetry.json`, `error-group-alert.json` (alerts) and `telescope-replay.json` (replay). |
+| `prices/` | `prices.example.json`: copy it to `prices/prices.json` and fill in your model prices for *Cost*. Mounted read-only into the sidecar at `/prices`. |
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
 | `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |
 | `docker-compose.yml` | n8n, sidecar, Grafana, plus optional `postgres` and `build` profiles. |
@@ -91,6 +92,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
 - **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors, then a **score** against your own reviews (see *Compare* and *Score*)
+- **Cost** view, a *Cost* column and the cost in the drawer: tokens per model times the prices in your prices file, per run, per workflow and per model, and per comparison (see *Cost*)
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
@@ -102,7 +104,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   - the run's **correlation id** in the header; click it to list every run with that id, whatever its status or error group
   - **Open in n8n** and **Copy ID** buttons
 
-Panel options: *Default view* can also be *Compare*. *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
+Panel options: *Default view* can also be *Compare* or *Cost*. *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
 
 ## Sidecar API
 
@@ -129,6 +131,10 @@ Panel options: *Default view* can also be *Compare*. *Sidecar URL* (the dashboar
 | `POST` | `/api/comparisons` | The same body plus `name` and `confirm_calls`, which must equal the number of calls. `409` when it doesn't, when the calls are over `REPLAY_MAX_CALLS`, or while replay is off. Starts the calls in the background (`202`) |
 | `GET` | `/api/comparisons` | Saved comparisons, newest first, with `status` (`running`, `done`, `interrupted`) and `calls_done` / `calls_planned` |
 | `GET` / `DELETE` | `/api/comparisons/:id` | One comparison with its `replays` (one per case and `variant_index`); delete removes it and its replays |
+| `GET` | `/api/prices` | The prices file as read: `path`, `loaded`, `currency`, `error` (what is wrong with it) and `prices` |
+| `GET` | `/api/cost` | `from`, `to`, `workflow`. Cost of the counted runs: `workflows` (runs, input/output tokens, `cost`), `models` (calls, tokens, `price`, `cost`) and `total`. `cost` is null for a model without a price; `estimated` marks costs from estimated tokens; `complete` is false when some model has no price |
+| `GET` | `/api/executions/:id/cost` | The run's cost per model. Each row of `/api/executions` also has `cost` (null without tokens per model) |
+| `GET` | `/api/comparisons/:id/cost` | The cost of each variant's replays, of the AI judge's calls, and the total |
 | `GET` | `/api/comparisons/:id/score` | Each variant's `exact`, `blind` and `judge` tallies (`hits` of `n` examples), the reference set (`references`), `best` per method (null on a tie or with no examples) and the judge's progress |
 | `GET` / `PUT` | `/api/comparisons/:id/blind` | The answers to rate blind, shuffled under opaque `token`s with no model names; `PUT` `{token, rating: "good"|"bad"|null}` saves or removes your rating |
 | `POST` | `/api/comparisons/:id/judge/plan` | `provider`, `model`. Calls nothing: returns `calls` (answers with a reference × their variant answers), `max_calls`, `without_reference` |
@@ -180,6 +186,22 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
 - **AI judge (optional)**: a model you pick compares each variant's answer with your reference and replies PASS or FAIL with one sentence. It is never told which model wrote an answer. It is labelled **AI opinion** everywhere and kept apart from your own ratings. It costs one model call per answer with a reference, goes through the same Telescope Replay webhook, and is confirmed and limited like a comparison (`REPLAY_MAX_CALLS`). A reply that starts with neither word counts as *unclear*, not as a pass or a fail.
 
 The judge and your ratings see the saved, masked copies of the answers. Ratings are deleted with their comparison.
+
+**Cost.** Cost is input and output tokens per model times the prices in a JSON file you keep. Nothing is built in and nothing is guessed: a model the file doesn't name shows **no price set**, and a total that leaves such a model out ends in **+**. A cost made from tokens n8n estimated (the provider reported no usage) starts with **~**.
+
+1. Copy `prices/prices.example.json` to `prices/prices.json` (the example sets no prices: keys that start with `_` are ignored).
+2. Under `models`, add each model by the name n8n records, with `input_per_million` and `output_per_million` from your provider's price page. Add `aliases` for other names of the same model (a dated name a provider answers with). `currency` defaults to `USD`.
+
+   ```json
+   { "currency": "USD", "models": { "my-model": { "input_per_million": 0.5, "output_per_million": 1.5, "aliases": ["my-model-2026-01-01"] } } }
+   ```
+3. Save. The sidecar reads the file again when it changes; no restart. An entry without both prices is skipped, and the *Cost* view says which.
+
+Where the tokens come from: each AI call's input and output tokens and model, from n8n's execution data when the sidecar reads a run (once, after it finishes), else from n8n's trace spans. On startup the sidecar also reads, once each, stored runs with tokens that were read before cost existed and that n8n still has. Runs n8n no longer has keep their total tokens but have no cost. Shown:
+
+- **per run**: the *Cost* column and the drawer's *Cost* field, per model;
+- **per workflow and per model**: the panel's **Cost** view, for the dashboard's time range and workflow filter, counted like the stats (manual test runs and sub-workflow runs are left out; replays never reach the stats);
+- **per comparison**: under a finished comparison, each variant's replays and the AI judge's calls, priced by the model you asked for.
 
 **Alerts.** Set `ALERT_WEBHOOK_URL` to an n8n webhook (import `n8n-templates/error-group-alert.json`) and the sidecar POSTs to it once when an error group first appears (`error_group.new`), and once when a group marked fixed fails again (`error_group.returned`). Repeats of an open group never alert. Groups that exist when alerts are first turned on, or when the grouping rules change, are recorded as open without alerts. A failure that happened before the group was marked fixed, but was reported late, doesn't reopen it. Each alert waits `ALERT_DELAY_MS` (60 s) before it's sent. If in that time the failure moved to another group (its description arrived later) or turned out to be a manual or sub-workflow run, the alert is dropped. Pending alerts are stored in the database, so a restart doesn't lose them. A failed delivery is retried after 1, 2, 4 and 8 minutes, then given up. The body:
 
@@ -266,6 +288,7 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `REPLAY_TIMEOUT_SECONDS` | `120` | How long one replayed model call may take |
 | `REPLAY_MAX_OUTPUT_TOKENS` | `2048` | Longest answer a replay asks for |
 | `REPLAY_MAX_CALLS` | `20` | Most model calls one comparison may make (answers × variants) |
+| `PRICES_FILE` | — (`/prices/prices.json` in compose) | JSON file of model prices per million input and output tokens, for *Cost*. Unset or missing: every model shows "no price set" |
 
 `docker-compose.yml` passes every variable above to the sidecar, and `.env.example` explains each one. A variable left empty or unset keeps the default, except `CORRELATION_ID_PATHS`: unset uses the default, and empty turns it off. A test fails if the sidecar reads a variable that compose does not pass.
 
@@ -309,7 +332,7 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 
 **n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
 
-**Replay, Compare and Score.** On startup the sidecar adds the `replays`, `comparisons` and `comparison_ratings` tables; nothing existing changes.
+**Replay, Compare, Score and Cost.** On startup the sidecar adds the `replays`, `comparisons`, `comparison_ratings` and `run_model_tokens` tables and the `model_tokens_at` column; nothing existing changes. It then reads the tokens per model of stored runs n8n still has, once each, in the background. If you use your own compose file, add `PRICES_FILE: /prices/prices.json` and the volume `./prices:/prices:ro` to the sidecar.
 
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 

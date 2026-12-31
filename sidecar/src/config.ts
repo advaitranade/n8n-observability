@@ -75,6 +75,8 @@ export interface Config {
   replayMaxOutputTokens: number;
   /** Most model calls one comparison may make (REPLAY_MAX_CALLS, default 20). */
   replayMaxCalls: number;
+  /** JSON file of model prices per million input and output tokens (PRICES_FILE). Unset: no prices. */
+  pricesFile?: string;
   logLevel: string;
 }
 
@@ -149,6 +151,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     replayTimeoutMs: Math.max(1, int(env.REPLAY_TIMEOUT_SECONDS, 120)) * 1000,
     replayMaxOutputTokens: Math.max(1, int(env.REPLAY_MAX_OUTPUT_TOKENS, 2048)),
     replayMaxCalls: Math.max(1, int(env.REPLAY_MAX_CALLS, 20)),
+    pricesFile: env.PRICES_FILE?.trim() || undefined,
     logLevel: env.LOG_LEVEL || 'info',
   };
 }

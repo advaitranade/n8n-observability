@@ -41,6 +41,7 @@ import type {
   ViewMode,
 } from '../types';
 import { ComparePanel, stepKey, type PickedStep } from './ComparePanel';
+import { CostValue, CostView } from './Cost';
 import { ExecutionDrawer } from './ExecutionDrawer';
 import { ESTIMATE_NOTE, TokenCount, tokenLabel } from './TokenCount';
 
@@ -424,6 +425,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
             { label: 'Executions', value: 'executions', icon: 'list-ul' },
             { label: 'Error groups', value: 'groups', icon: 'layer-group' },
             { label: picked.length ? `Compare (${picked.length})` : 'Compare', value: 'compare', icon: 'columns' },
+            { label: 'Cost', value: 'cost', icon: 'dollar-alt' },
           ]}
         />
         {view !== 'compare' && (
@@ -610,7 +612,9 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
         </Alert>
       )}
 
-      {view === 'compare' ? (
+      {view === 'cost' ? (
+        <CostView client={client} from={from} to={to} workflow={effectiveWorkflows} />
+      ) : view === 'compare' ? (
         <ComparePanel client={client} picked={picked} onPickedChange={setPicked} />
       ) : (
         <div className={styles.tableWrap}>
@@ -626,6 +630,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                   <th className={styles.th}>Error message</th>
                   {sortHeader('duration_ms', 'Duration', styles.num)}
                   {sortHeader('token_count', 'Tokens', styles.num)}
+                  <th className={cx(styles.th, styles.num)}>Cost</th>
                   {sortHeader('ts', 'Timestamp')}
                 </tr>
               </thead>
@@ -708,6 +713,9 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                         testId="row-tokens"
                       />
                     </td>
+                    <td className={cx(styles.td, styles.num)}>
+                      <CostValue cost={r.cost} testId="row-cost" />
+                    </td>
                     <td className={cx(styles.td, styles.time)} data-testid="row-time">
                       <Tooltip content={formatTimestamp(r.ts)} placement="top-end">
                         <span tabIndex={0} aria-label={formatTimestamp(r.ts)}>
@@ -719,7 +727,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
                 ))}
                 {!loading && rows.length === 0 && !error && (
                   <tr>
-                    <td colSpan={9} className={styles.empty}>
+                    <td colSpan={10} className={styles.empty}>
                       No executions in this time range. Point n8n&apos;s Error Workflow and the telemetry sub-workflow
                       at the sidecar to start collecting.
                     </td>

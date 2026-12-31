@@ -108,9 +108,12 @@ services:
       REPLAY_TIMEOUT_SECONDS: ${REPLAY_TIMEOUT_SECONDS:-}
       REPLAY_MAX_OUTPUT_TOKENS: ${REPLAY_MAX_OUTPUT_TOKENS:-}
       REPLAY_MAX_CALLS: ${REPLAY_MAX_CALLS:-}
+      # model prices per million tokens (copy prices/prices.example.json to prices/prices.json)
+      PRICES_FILE: ${PRICES_FILE:-/prices/prices.json}
       LOG_LEVEL: ${SIDECAR_LOG_LEVEL:-info}
     volumes:
       - sidecar_data:/data
+      - ./prices:/prices:ro
 
   grafana:
     <<: *restart
