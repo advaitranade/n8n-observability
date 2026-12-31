@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="Telescope for n8n workflows" width="520">
+</p>
+
 # Telescope: observability for self-hosted n8n
 
 Upgrade-safe observability for self-hosted n8n: a small **telemetry sidecar**, an unsigned **Grafana panel plugin** mounted into
