@@ -116,3 +116,34 @@ describe('n8n sends its traces to the sidecar', () => {
     expect(sidecarEnv.get('TRACES_ENABLED')).toBe('${TRACES_ENABLED:-true}');
   });
 });
+
+describe('published ports stay on this machine by default', () => {
+  /** The `ports:` entries of one service, as written. */
+  const portsOf = (service: string): string[] => {
+    const lines = compose.split('\n');
+    const start = lines.findIndex((l) => l === `  ${service}:`);
+    const out: string[] = [];
+    let inPorts = false;
+    for (const line of lines.slice(start + 1)) {
+      if (/^ {0,3}\S/.test(line)) break;
+      if (/^ {4}ports:\s*$/.test(line)) {
+        inPorts = true;
+        continue;
+      }
+      if (/^ {4}\S/.test(line)) inPorts = false;
+      const m = inPorts ? /^ {6}- "([^"]+)"/.exec(line) : null;
+      if (m) out.push(m[1]!);
+    }
+    return out;
+  };
+
+  it('publishes n8n, the sidecar and Grafana on BIND_ADDRESS, 127.0.0.1 unless set', () => {
+    for (const [service, port] of [['n8n', 5678], ['sidecar', 4000], ['grafana', 3000]] as const) {
+      const ports = portsOf(service);
+      expect(ports, service).toHaveLength(1);
+      expect(ports[0]).toMatch(new RegExp(`^\\$\\{BIND_ADDRESS:-127\\.0\\.0\\.1\\}:\\$\\{[A-Z0-9_]+_HOST_PORT:-${port}\\}:${port}$`));
+      expect(resolveUnset(ports[0]!)).toBe(`127.0.0.1:${port}:${port}`);
+    }
+    expect(envExample).toMatch(/^BIND_ADDRESS=127\.0\.0\.1$/m);
+  });
+});

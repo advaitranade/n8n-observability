@@ -18,7 +18,7 @@ services:
     <<: *restart
     image: n8nio/n8n:${N8N_VERSION:-latest}
     ports:
-      - "${N8N_HOST_PORT:-5678}:5678"
+      - "${BIND_ADDRESS:-127.0.0.1}:${N8N_HOST_PORT:-5678}:5678"
     environment:
       N8N_HOST: localhost
       N8N_PORT: "5678"
@@ -58,7 +58,7 @@ services:
     build: ./sidecar
     image: n8n-telemetry-sidecar:local
     ports:
-      - "${SIDECAR_HOST_PORT:-4000}:4000" # the browser (Grafana panel) calls the read API directly
+      - "${BIND_ADDRESS:-127.0.0.1}:${SIDECAR_HOST_PORT:-4000}:4000" # the browser (Grafana panel) calls the read API directly
     # Every setting the sidecar reads (sidecar/src/config.ts), so setting it in .env works; see .env.example.
     # An empty value means "use the sidecar's default", except CORRELATION_ID_PATHS, where empty means "off".
     environment:
@@ -112,7 +112,7 @@ services:
     # stopped at 13.0.2, below this plugin's minimum (13.2.0).
     image: ${GRAFANA_IMAGE:-grafana/grafana}:${GRAFANA_VERSION:-13.2.4}
     ports:
-      - "${GRAFANA_HOST_PORT:-3000}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000"
     environment:
       GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: n8n-execution-inspector-panel
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}

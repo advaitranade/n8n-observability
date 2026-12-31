@@ -29,10 +29,10 @@ docker compose up -d --build
 ```
 
 - n8n: http://localhost:5678 (create the owner account on first visit)
-- Grafana: http://localhost:3000 (admin / admin). The home dashboard is **n8n → n8n Observability**.
+- Grafana: http://localhost:3000 (admin / admin: change it on first login). The home dashboard is **n8n → n8n Observability**.
 - Sidecar: http://localhost:4000/health
 
-If ports are taken, set `N8N_HOST_PORT`, `GRAFANA_HOST_PORT`, `SIDECAR_HOST_PORT` in `.env`. If you change
+The ports are published on `127.0.0.1` only, so nothing is reachable from other machines. To open them to your network, set `BIND_ADDRESS=0.0.0.0` in `.env`, but first follow [Before opening it to a network](#before-opening-it-to-a-network). If ports are taken, set `N8N_HOST_PORT`, `GRAFANA_HOST_PORT`, `SIDECAR_HOST_PORT` in `.env`. If you change
 the Grafana or n8n URLs, also set `GRAFANA_PUBLIC_URL` (used for the sidecar's CORS allow-list) and `N8N_PUBLIC_URL` (used for "Open in n8n" links).
 
 ### Connect n8n
@@ -218,6 +218,17 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 Postgres: set `DATABASE_URL=postgres://telemetry:telemetry@postgres:5432/telemetry`, then run `docker compose --profile postgres up -d`. Tables are created automatically, and the same SQL is tested against both engines.
 
 ## Security notes
+
+### Before opening it to a network
+
+The defaults are for one machine: every port listens on `127.0.0.1`, Grafana starts with `admin` / `admin`, and the sidecar accepts requests without a token. Before you set `BIND_ADDRESS` to anything else, or put the stack behind a proxy, tunnel or public URL:
+
+1. **Change Grafana's `admin` / `admin` login.** Change the password on first login, or set `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD` in `.env` before the first start (they only apply to a new Grafana database).
+2. **Set `INGEST_TOKEN`.** Without it, anyone who reaches the sidecar can write runs into it. Send the same token from the n8n workflows that post to `/ingest/*`; compose already passes it to n8n's traces.
+3. **Set `READ_TOKEN`.** Without it, anyone who reaches port 4000 can read execution data, prompts, answers and webhook requests.
+4. Set `CORS_ORIGINS` to your Grafana URL.
+
+### Details
 
 - The n8n API key lives only in the sidecar. The proxy validates execution ids (`^[A-Za-z0-9_-]{1,64}$`) so a caller cannot reach other n8n API routes.
 - The panel calls the sidecar **from the browser**, so anyone who can reach port 4000 can read execution payloads. Payloads can contain customer data. For anything beyond localhost:
