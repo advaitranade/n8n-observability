@@ -4,7 +4,7 @@ Ready-to-import dashboards for any Grafana 11 or later. In Grafana, open **Dashb
 
 | File | What it shows | Needs |
 | --- | --- | --- |
-| [`n8n-observability.json`](n8n-observability.json) | Executions table, error groups, recent failures and the execution/node drawer, through the **n8n Execution & Node Inspector** panel. | The telemetry sidecar running, and the `n8n-execution-inspector-panel` plugin installed. |
+| [`n8n-observability.json`](n8n-observability.json) | Executions table, error groups, recent failures and the execution/node drawer, through the **Telescope for n8n** panel. | The telemetry sidecar running, and the `n8n-execution-inspector-panel` plugin installed. |
 | [`n8n-executions-sqlite.json`](n8n-executions-sqlite.json) | Success, error and cancelled counts, plus the 100 most recent executions with a link to each one in n8n. It reads n8n's own database directly, so no sidecar is needed. | n8n on SQLite, plus the [SQLite datasource](https://grafana.com/grafana/plugins/frser-sqlite-datasource/) (`frser-sqlite-datasource`). |
 
 ## n8n Observability

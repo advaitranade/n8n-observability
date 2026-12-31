@@ -18,7 +18,7 @@
     {
       "type": "panel",
       "id": "n8n-execution-inspector-panel",
-      "name": "n8n Execution & Node Inspector",
+      "name": "Telescope for n8n",
       "version": ""
     },
     {
@@ -95,7 +95,7 @@
     {
       "id": 1,
       "type": "n8n-execution-inspector-panel",
-      "title": "n8n Execution & Node Inspector",
+      "title": "Telescope for n8n",
       "description": "Click a row to inspect each node's input/output, timings and LLM prompts/responses.",
       "gridPos": {
         "h": 22,

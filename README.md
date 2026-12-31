@@ -1,7 +1,9 @@
-# n8n Observability on stock Grafana
+# Telescope: observability for self-hosted n8n
 
 Upgrade-safe observability for self-hosted n8n: a small **telemetry sidecar**, an unsigned **Grafana panel plugin** mounted into
 stock Grafana OSS, and **importable n8n workflows**. Grafana core is not forked or patched, so upgrading Grafana or n8n means changing an image tag.
+
+Not affiliated with n8n or Grafana Labs.
 
 ```
  n8n ──(Error Trigger workflow)──────▶ POST /ingest/error ─┐
@@ -14,7 +16,7 @@ stock Grafana OSS, and **importable n8n workflows**. Grafana core is not forked 
 | Path | What it is |
 | --- | --- |
 | `sidecar/` | Node.js + TypeScript + Fastify 5. Stores normalized execution telemetry and exposes the read API and the n8n proxy. |
-| `grafana-plugin/` | `@grafana/create-plugin` React panel **n8n Execution & Node Inspector** (`n8n-execution-inspector-panel`). |
+| `grafana-plugin/` | `@grafana/create-plugin` React panel **Telescope for n8n** (id `n8n-execution-inspector-panel`, unchanged so existing dashboards keep working). |
 | `n8n-templates/` | `global-error-workflow.json` and `log-run-telemetry.json`, both importable. |
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
 | `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |

@@ -241,7 +241,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // Friendly index for people who open the sidecar URL in a browser.
   app.get('/', async () => ({
     service: 'n8n-telemetry-sidecar',
-    message: 'This is the telemetry API used by the Grafana "n8n Execution & Node Inspector" panel. Open Grafana to view the data.',
+    message: 'This is the telemetry API used by the Grafana "Telescope for n8n" panel. Open Grafana to view the data.',
     n8n_api_configured: n8n.configured,
     endpoints: {
       health: 'GET /health',

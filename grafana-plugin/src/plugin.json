@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
   "type": "panel",
-  "name": "n8n Execution & Node Inspector",
+  "name": "Telescope for n8n",
   "id": "n8n-execution-inspector-panel",
   "info": {
     "keywords": [
