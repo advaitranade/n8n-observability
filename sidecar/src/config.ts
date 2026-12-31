@@ -73,6 +73,8 @@ export interface Config {
   replayTimeoutMs: number;
   /** Longest answer a replay asks the model for, in tokens (REPLAY_MAX_OUTPUT_TOKENS, default 2048). */
   replayMaxOutputTokens: number;
+  /** Most model calls one comparison may make (REPLAY_MAX_CALLS, default 20). */
+  replayMaxCalls: number;
   logLevel: string;
 }
 
@@ -146,6 +148,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     replayWebhookToken: env.REPLAY_WEBHOOK_TOKEN || undefined,
     replayTimeoutMs: Math.max(1, int(env.REPLAY_TIMEOUT_SECONDS, 120)) * 1000,
     replayMaxOutputTokens: Math.max(1, int(env.REPLAY_MAX_OUTPUT_TOKENS, 2048)),
+    replayMaxCalls: Math.max(1, int(env.REPLAY_MAX_CALLS, 20)),
     logLevel: env.LOG_LEVEL || 'info',
   };
 }

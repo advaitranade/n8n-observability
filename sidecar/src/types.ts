@@ -247,10 +247,42 @@ export interface Replay {
   original_answer: string | null;
   /** Tools the original step could call; the replay called none. */
   original_tools: string[];
+  /** Set when the replay is part of a comparison: which one, and which of its variants. */
+  comparison_id: string | null;
+  variant_index: number | null;
   created_at: number;
 }
 
-export type ReplayInput = Omit<Replay, 'id' | 'created_at'>;
+export type ReplayInput = Omit<Replay, 'id' | 'created_at' | 'comparison_id' | 'variant_index'> & { comparison_id?: string | null; variant_index?: number | null };
+
+/** One AI step of a run, as picked for a comparison. */
+export interface ComparisonCase {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+}
+
+/** A model, and optionally a system prompt that replaces each case's own (null keeps it). */
+export interface ComparisonVariant {
+  label: string;
+  provider: string;
+  model: string;
+  system_prompt: string | null;
+}
+
+/** Saved AI steps replayed with 2 to 4 variants. Its replays hold the answers. */
+export interface Comparison {
+  id: string;
+  name: string | null;
+  /** running, done, or interrupted (the sidecar stopped before it finished). */
+  status: 'running' | 'done' | 'interrupted';
+  cases: ComparisonCase[];
+  variants: ComparisonVariant[];
+  calls_planned: number;
+  calls_done: number;
+  created_at: number;
+  finished_at: number | null;
+}
 
 export type ReviewInput = Pick<Review, 'execution_id' | 'node_name' | 'run_index' | 'verdict' | 'corrected_answer' | 'note' | 'prompt' | 'answer' | 'model'>;
 

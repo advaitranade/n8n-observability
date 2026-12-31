@@ -13,6 +13,9 @@ interface Props {
   /** null while loading, or when the sidecar could not say. */
   status: ReplayStatus | null;
   client: SidecarClient;
+  /** Adds this answer to the Compare view (when the panel offers it). */
+  onAddToComparison?: () => void;
+  added?: boolean;
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -26,7 +29,15 @@ const tokens = (r: Pick<Replay, 'input_tokens' | 'output_tokens'>) =>
  * Sends one AI step's prompt to a model again, through the Telescope Replay workflow: one model call with no
  * tools. It never runs the original workflow, so nothing is sent and nothing is changed anywhere.
  */
-export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, status, client }) => {
+export const ReplayBox: React.FC<Props> = ({
+  executionId,
+  nodeName,
+  runIndex,
+  status,
+  client,
+  onAddToComparison,
+  added,
+}) => {
   const styles = useStyles2(getStyles);
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<ReplaySource | null>(null);
@@ -47,7 +58,10 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
     setLoading(true);
     setError(null);
     try {
-      const [src, saved] = await Promise.all([client.replaySource(executionId, nodeName, runIndex), client.replays(executionId, nodeName, runIndex).catch(() => [])]);
+      const [src, saved] = await Promise.all([
+        client.replaySource(executionId, nodeName, runIndex),
+        client.replays(executionId, nodeName, runIndex).catch(() => []),
+      ]);
       setSource(src);
       setProvider(src.provider ?? '');
       setModel(src.model ?? '');
@@ -65,7 +79,15 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
     setBusy(true);
     setError(null);
     try {
-      const r = await client.replay({ execution_id: executionId, node_name: nodeName, run_index: runIndex, provider, model: model.trim(), system_prompt: system, user_prompt: user });
+      const r = await client.replay({
+        execution_id: executionId,
+        node_name: nodeName,
+        run_index: runIndex,
+        provider,
+        model: model.trim(),
+        system_prompt: system,
+        user_prompt: user,
+      });
       if (result) {
         setEarlier((prev) => [result, ...prev]);
       }
@@ -83,6 +105,19 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
         <Button size="sm" variant="secondary" icon="sync" disabled={!enabled} onClick={start} data-testid="replay-open">
           Replay
         </Button>
+        {onAddToComparison && (
+          <Button
+            size="sm"
+            variant="secondary"
+            fill="text"
+            icon={added ? 'check' : 'columns'}
+            disabled={added}
+            onClick={onAddToComparison}
+            data-testid="compare-add"
+          >
+            {added ? 'In Compare' : 'Add to comparison'}
+          </Button>
+        )}
         {status && !status.enabled && (
           <span className={styles.muted} data-testid="replay-off">
             {status.reason}
@@ -98,8 +133,17 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
     <div className={styles.box} data-testid="replay-box">
       <div className={styles.row}>
         <span className={styles.label}>Replay</span>
-        <span className={styles.muted}>One model call with no tools. Your workflow is not run: nothing is sent and nothing is changed.</span>
-        <Button size="sm" variant="secondary" fill="text" icon="times" onClick={() => setOpen(false)} data-testid="replay-close">
+        <span className={styles.muted}>
+          One model call with no tools. Your workflow is not run: nothing is sent and nothing is changed.
+        </span>
+        <Button
+          size="sm"
+          variant="secondary"
+          fill="text"
+          icon="times"
+          onClick={() => setOpen(false)}
+          data-testid="replay-close"
+        >
           Close
         </Button>
       </div>
@@ -107,7 +151,13 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
       {source && (
         <>
           {notes.map((n) => (
-            <Alert key={n} severity={source.source === 'masked_copy' && n === notes[0] ? 'warning' : 'info'} title="" className={styles.field} data-testid="replay-note">
+            <Alert
+              key={n}
+              severity={source.source === 'masked_copy' && n === notes[0] ? 'warning' : 'info'}
+              title=""
+              className={styles.field}
+              data-testid="replay-note"
+            >
               {n}
             </Alert>
           ))}
@@ -115,23 +165,47 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
             <Field label="Provider" className={styles.field}>
               <RadioButtonGroup
                 size="sm"
-                options={(status?.providers ?? ['openai', 'anthropic']).map((p) => ({ label: p === 'openai' ? 'OpenAI' : p === 'anthropic' ? 'Anthropic' : p, value: p }))}
+                options={(status?.providers ?? ['openai', 'anthropic']).map((p) => ({
+                  label: p === 'openai' ? 'OpenAI' : p === 'anthropic' ? 'Anthropic' : p,
+                  value: p,
+                }))}
                 value={provider}
                 onChange={(v) => setProvider(v)}
               />
             </Field>
             <Field label="Model" className={styles.field}>
-              <Input value={model} onChange={(e) => setModel(e.currentTarget.value)} placeholder="e.g. gpt-4o-mini" data-testid="replay-model" />
+              <Input
+                value={model}
+                onChange={(e) => setModel(e.currentTarget.value)}
+                placeholder="e.g. gpt-4o-mini"
+                data-testid="replay-model"
+              />
             </Field>
           </div>
           <Field label="System prompt" className={styles.field}>
-            <TextArea rows={3} value={system} onChange={(e) => setSystem(e.currentTarget.value)} data-testid="replay-system" />
+            <TextArea
+              rows={3}
+              value={system}
+              onChange={(e) => setSystem(e.currentTarget.value)}
+              data-testid="replay-system"
+            />
           </Field>
           <Field label="User prompt" className={styles.field}>
-            <TextArea rows={5} value={user} onChange={(e) => setUser(e.currentTarget.value)} data-testid="replay-user" />
+            <TextArea
+              rows={5}
+              value={user}
+              onChange={(e) => setUser(e.currentTarget.value)}
+              data-testid="replay-user"
+            />
           </Field>
           <div className={styles.row}>
-            <Button size="sm" icon={busy ? undefined : 'play'} disabled={busy || !ready || !enabled} onClick={run} data-testid="replay-run">
+            <Button
+              size="sm"
+              icon={busy ? undefined : 'play'}
+              disabled={busy || !ready || !enabled}
+              onClick={run}
+              data-testid="replay-run"
+            >
               {busy ? 'Waiting for the model…' : 'Replay (1 model call)'}
             </Button>
             {!provider && <span className={styles.muted}>Pick the provider of this model.</span>}
@@ -156,7 +230,11 @@ export const ReplayBox: React.FC<Props> = ({ executionId, nodeName, runIndex, st
   );
 };
 
-const ReplayResult: React.FC<{ replay: Replay; styles: ReturnType<typeof getStyles>; testId?: string }> = ({ replay: r, styles, testId }) => (
+const ReplayResult: React.FC<{ replay: Replay; styles: ReturnType<typeof getStyles>; testId?: string }> = ({
+  replay: r,
+  styles,
+  testId,
+}) => (
   <div className={styles.result} data-testid={testId}>
     <div className={styles.row}>
       <strong>{r.answer_model ?? r.model}</strong>
@@ -173,17 +251,42 @@ const ReplayResult: React.FC<{ replay: Replay; styles: ReturnType<typeof getStyl
     ) : (
       <pre className={styles.answer}>{r.answer}</pre>
     )}
-    {r.original_tools.length > 0 && <div className={styles.muted}>The original could use tools ({r.original_tools.join(', ')}); this replay did not.</div>}
+    {r.original_tools.length > 0 && (
+      <div className={styles.muted}>
+        The original could use tools ({r.original_tools.join(', ')}); this replay did not.
+      </div>
+    )}
   </div>
 );
 
 const getStyles = (theme: GrafanaTheme2) => ({
-  box: css({ marginTop: theme.spacing(1), paddingTop: theme.spacing(1), borderTop: `1px dashed ${theme.colors.border.weak}` }),
-  row: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(1), flexWrap: 'wrap', marginTop: theme.spacing(1) }),
+  box: css({
+    marginTop: theme.spacing(1),
+    paddingTop: theme.spacing(1),
+    borderTop: `1px dashed ${theme.colors.border.weak}`,
+  }),
+  row: css({
+    display: 'flex',
+    alignItems: 'center',
+    gap: theme.spacing(1),
+    flexWrap: 'wrap',
+    marginTop: theme.spacing(1),
+  }),
   grid: css({ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: theme.spacing(2), alignItems: 'end' }),
   label: css({ fontWeight: theme.typography.fontWeightMedium, marginRight: theme.spacing(0.5) }),
   muted: css({ color: theme.colors.text.secondary, fontSize: theme.typography.bodySmall.fontSize }),
   field: css({ marginTop: theme.spacing(1), marginBottom: 0 }),
-  result: css({ marginTop: theme.spacing(1), padding: theme.spacing(1), background: theme.colors.background.secondary, borderRadius: theme.shape.radius.default }),
-  answer: css({ whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: `${theme.spacing(1)} 0 0`, maxHeight: 320, overflow: 'auto' }),
+  result: css({
+    marginTop: theme.spacing(1),
+    padding: theme.spacing(1),
+    background: theme.colors.background.secondary,
+    borderRadius: theme.shape.radius.default,
+  }),
+  answer: css({
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+    margin: `${theme.spacing(1)} 0 0`,
+    maxHeight: 320,
+    overflow: 'auto',
+  }),
 });

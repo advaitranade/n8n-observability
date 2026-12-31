@@ -3,7 +3,7 @@ import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import { maskText } from '../privacy.js';
 import { randomUUID } from 'node:crypto';
-import type { AlertKind, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Replay, ReplayInput, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
+import type { AlertKind, Comparison, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Replay, ReplayInput, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
 
@@ -82,6 +82,15 @@ export interface Store {
   saveReplay(r: ReplayInput): Promise<Replay>;
   /** Replays of a run, newest first; of one AI step when node is given. */
   replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]>;
+  /** Every review, newest first (the answers a comparison can be made of). */
+  allReviews(opts?: { limit?: number; verdict?: 'good' | 'bad' }): Promise<Review[]>;
+  saveComparison(c: Omit<Comparison, 'id' | 'created_at' | 'finished_at' | 'calls_done' | 'status'>): Promise<Comparison>;
+  comparisonProgress(id: string, update: { calls_done: number; status?: Comparison['status'] }): Promise<void>;
+  comparisons(limit?: number): Promise<Comparison[]>;
+  comparison(id: string): Promise<Comparison | null>;
+  comparisonReplays(id: string): Promise<Replay[]>;
+  /** Deletes a comparison and its replays. False when there is none. */
+  deleteComparison(id: string): Promise<boolean>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
   dueAlerts(now?: number): Promise<DueAlert[]>;
@@ -299,6 +308,18 @@ function ddl(dialect: Dialect): string[] {
       created_at BIGINT NOT NULL
     )`,
     'CREATE INDEX IF NOT EXISTS ix_replays_step ON replays (execution_id, node_name, run_index, created_at)',
+    // Comparisons: saved AI steps replayed with 2 to 4 variants; the answers are their replays.
+    `CREATE TABLE IF NOT EXISTS comparisons (
+      id TEXT PRIMARY KEY,
+      name TEXT,
+      status TEXT NOT NULL,
+      cases_json TEXT NOT NULL,
+      variants_json TEXT NOT NULL,
+      calls_planned INTEGER NOT NULL,
+      calls_done INTEGER NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      finished_at BIGINT
+    )`,
     // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
     `CREATE TABLE IF NOT EXISTS error_group_state (
       error_signature TEXT NOT NULL,
@@ -628,7 +649,33 @@ function replayRow(r: Record<string, unknown>): Replay {
     original_model: strOrNull(r.original_model),
     original_answer: strOrNull(r.original_answer),
     original_tools: tools,
+    comparison_id: strOrNull(r.comparison_id),
+    variant_index: numOrNull(r.variant_index),
     created_at: Number(r.created_at),
+  };
+}
+
+function jsonArray<T>(v: unknown): T[] {
+  try {
+    const parsed = JSON.parse(String(v ?? '[]'));
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function comparisonRow(r: Record<string, unknown>): Comparison {
+  const status = String(r.status);
+  return {
+    id: String(r.id),
+    name: strOrNull(r.name),
+    status: status === 'done' || status === 'interrupted' ? status : 'running',
+    cases: jsonArray(r.cases_json),
+    variants: jsonArray(r.variants_json),
+    calls_planned: Number(r.calls_planned),
+    calls_done: Number(r.calls_done),
+    created_at: Number(r.created_at),
+    finished_at: numOrNull(r.finished_at),
   };
 }
 
@@ -668,6 +715,11 @@ export class SqlStore implements Store {
     await this.ensureColumn('executions', 'review_state', 'TEXT');
     await this.ensureColumn('executions', 'has_trace_event', 'INTEGER NOT NULL DEFAULT 0');
     await this.ensureColumn('executions', 'trace_json', 'TEXT');
+    await this.ensureColumn('replays', 'comparison_id', 'TEXT');
+    await this.ensureColumn('replays', 'variant_index', 'INTEGER');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS ix_replays_comparison ON replays (comparison_id, variant_index)');
+    // a comparison left running by a sidecar that stopped will not finish
+    await this.db.query("UPDATE comparisons SET status = 'interrupted', finished_at = ? WHERE status = 'running'", [Date.now()]);
     // counts stored before the sidecar counted tokens itself were all sent by a workflow
     await this.db.query("UPDATE executions SET token_count_source = 'workflow' WHERE token_count IS NOT NULL AND token_count_source IS NULL");
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_executions_correlation ON executions (correlation_id, ts)');
@@ -1465,8 +1517,9 @@ export class SqlStore implements Store {
          AND (started_at IS NULL OR started_at < ?)`,
       [olderThanTs]
     );
-    // replays follow the same retention, by when they were made
+    // replays and comparisons follow the same retention, by when they were made
     await this.db.query('DELETE FROM replays WHERE created_at < ?', [olderThanTs]);
+    await this.db.query("DELETE FROM comparisons WHERE created_at < ? AND status <> 'running'", [olderThanTs]);
     return rows.length;
   }
 
@@ -1575,6 +1628,8 @@ export class SqlStore implements Store {
     const r: Replay = {
       ...input,
       id: randomUUID(),
+      comparison_id: input.comparison_id ?? null,
+      variant_index: input.variant_index ?? null,
       created_at: Date.now(),
       system_prompt: mask(input.system_prompt),
       user_prompt: mask(input.user_prompt),
@@ -1584,13 +1639,68 @@ export class SqlStore implements Store {
     };
     await this.db.query(
       `INSERT INTO replays (id, execution_id, node_name, run_index, workflow_id, workflow_name, source, provider, model, answer_model, system_prompt,
-         user_prompt, edited, answer, error, input_tokens, output_tokens, duration_ms, original_model, original_answer, original_tools, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         user_prompt, edited, answer, error, input_tokens, output_tokens, duration_ms, original_model, original_answer, original_tools, created_at,
+         comparison_id, variant_index)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [r.id, r.execution_id, r.node_name, r.run_index, r.workflow_id, r.workflow_name, r.source, r.provider, r.model, r.answer_model, r.system_prompt,
         r.user_prompt, r.edited ? 1 : 0, r.answer, r.error, r.input_tokens, r.output_tokens, r.duration_ms, r.original_model, r.original_answer,
-        JSON.stringify(r.original_tools), r.created_at]
+        JSON.stringify(r.original_tools), r.created_at, r.comparison_id, r.variant_index]
     );
     return r;
+  }
+
+  async allReviews(opts: { limit?: number; verdict?: 'good' | 'bad' } = {}): Promise<Review[]> {
+    const limit = Math.min(Math.max(opts.limit ?? 200, 1), 1000);
+    const rows = opts.verdict
+      ? await this.db.query<{ execution_id: string }>('SELECT DISTINCT execution_id FROM reviews WHERE verdict = ?', [opts.verdict])
+      : await this.db.query<{ execution_id: string }>('SELECT DISTINCT execution_id FROM reviews');
+    const all: Review[] = [];
+    for (const r of rows) {
+      all.push(...(await this.reviews(String(r.execution_id))));
+    }
+    return all
+      .filter((r) => !opts.verdict || r.verdict === opts.verdict)
+      .sort((a, b) => b.updated_at - a.updated_at)
+      .slice(0, limit);
+  }
+
+  async saveComparison(c: Omit<Comparison, 'id' | 'created_at' | 'finished_at' | 'calls_done' | 'status'>): Promise<Comparison> {
+    const variants = c.variants.map((v) => ({ ...v, system_prompt: maskText(v.system_prompt, this.maskFields) }));
+    const saved: Comparison = { ...c, variants, id: randomUUID(), status: 'running', calls_done: 0, created_at: Date.now(), finished_at: null };
+    await this.db.query(
+      'INSERT INTO comparisons (id, name, status, cases_json, variants_json, calls_planned, calls_done, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [saved.id, saved.name, saved.status, JSON.stringify(saved.cases), JSON.stringify(variants), saved.calls_planned, 0, saved.created_at, null]
+    );
+    return saved;
+  }
+
+  async comparisonProgress(id: string, update: { calls_done: number; status?: Comparison['status'] }): Promise<void> {
+    if (update.status && update.status !== 'running') {
+      await this.db.query('UPDATE comparisons SET calls_done = ?, status = ?, finished_at = ? WHERE id = ?', [update.calls_done, update.status, Date.now(), id]);
+    } else {
+      await this.db.query('UPDATE comparisons SET calls_done = ? WHERE id = ?', [update.calls_done, id]);
+    }
+  }
+
+  async comparisons(limit = 100): Promise<Comparison[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM comparisons ORDER BY created_at DESC LIMIT ?', [Math.min(Math.max(limit, 1), 500)]);
+    return rows.map(comparisonRow);
+  }
+
+  async comparison(id: string): Promise<Comparison | null> {
+    const [row] = await this.db.query<Record<string, unknown>>('SELECT * FROM comparisons WHERE id = ?', [id]);
+    return row ? comparisonRow(row) : null;
+  }
+
+  async comparisonReplays(id: string): Promise<Replay[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM replays WHERE comparison_id = ? ORDER BY variant_index, created_at', [id]);
+    return rows.map(replayRow);
+  }
+
+  async deleteComparison(id: string): Promise<boolean> {
+    const rows = await this.db.query('DELETE FROM comparisons WHERE id = ? RETURNING id', [id]);
+    await this.db.query('DELETE FROM replays WHERE comparison_id = ?', [id]);
+    return rows.length > 0;
   }
 
   async replays(executionId: string, node?: { node_name: string; run_index: number }): Promise<Replay[]> {

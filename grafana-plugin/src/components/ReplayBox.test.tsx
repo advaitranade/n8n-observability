@@ -17,7 +17,9 @@ const source = {
   user_prompt: 'What is 2+2?',
   original_answer: '2 + 2 = 4',
   original_tools: ['Send email'],
-  notes: ['The original answer could use tools (Send email); this replay called the model with no tools, so its answer may differ for that reason.'],
+  notes: [
+    'The original answer could use tools (Send email); this replay called the model with no tools, so its answer may differ for that reason.',
+  ],
 };
 
 const replayed = {
@@ -54,13 +56,23 @@ function sidecar(opts: { enabled?: boolean; masked?: boolean } = {}) {
     sent.push({ method, url, body });
     if (url.endsWith('/api/replay/status')) {
       return opts.enabled === false
-        ? jsonResponse({ enabled: false, reason: 'Replay is off: set REPLAY_WEBHOOK_URL, REPLAY_WEBHOOK_TOKEN on the sidecar.', providers: ['openai', 'anthropic'], max_output_tokens: 2048 })
+        ? jsonResponse({
+            enabled: false,
+            reason: 'Replay is off: set REPLAY_WEBHOOK_URL, REPLAY_WEBHOOK_TOKEN on the sidecar.',
+            providers: ['openai', 'anthropic'],
+            max_output_tokens: 2048,
+          })
         : jsonResponse({ enabled: true, reason: null, providers: ['openai', 'anthropic'], max_output_tokens: 2048 });
     }
     if (url.includes('/replay-source')) {
       return jsonResponse(
         opts.masked
-          ? { ...source, source: 'masked_copy', original_tools: [], notes: ['n8n no longer has this run, so this replay uses the masked copy saved with your review.'] }
+          ? {
+              ...source,
+              source: 'masked_copy',
+              original_tools: [],
+              notes: ['n8n no longer has this run, so this replay uses the masked copy saved with your review.'],
+            }
           : source
       );
     }
@@ -78,7 +90,14 @@ function sidecar(opts: { enabled?: boolean; masked?: boolean } = {}) {
     }
     return jsonResponse({}, 404);
   });
-  return { client: new SidecarClient({ baseUrl: 'http://sidecar.test', readToken: 'r', fetchImpl: fetchImpl as unknown as typeof fetch }), sent };
+  return {
+    client: new SidecarClient({
+      baseUrl: 'http://sidecar.test',
+      readToken: 'r',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    }),
+    sent,
+  };
 }
 
 describe('Replay in the drawer', () => {

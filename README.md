@@ -90,6 +90,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   When runs carry a **correlation id** (see below), items are counted by it instead, and the message is only the fallback for runs without one. Correlation ids show with a link icon; clicking one lists the group's runs with that id.
   Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
+- **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors (see *Compare*)
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
@@ -101,7 +102,7 @@ If you run your own Grafana instead of the provisioned one, import the files in 
   - the run's **correlation id** in the header; click it to list every run with that id, whatever its status or error group
   - **Open in n8n** and **Copy ID** buttons
 
-Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
+Panel options: *Default view* can also be *Compare*. *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
 
 ## Sidecar API
 
@@ -123,6 +124,11 @@ Panel options: *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url`
 | `GET` | `/api/executions/:id/replay-source?node_name=&run_index=` | The AI step's `system_prompt`, `user_prompt`, `model`, `provider`, `original_answer`, `original_tools` and `source` (`n8n`, or `masked_copy` from a review when n8n no longer has the run), with `notes` to show |
 | `POST` | `/api/replay` | `execution_id`, `node_name`, `run_index`, and optionally an edited `provider`, `model`, `system_prompt`, `user_prompt`. **One model call** through the Telescope Replay webhook, with no tools. Returns the `answer`, `input_tokens`, `output_tokens`, `duration_ms` or `error`, and saves the replay masked. `409` while replay is off |
 | `GET` | `/api/executions/:id/replays?node_name=&run_index=` | Saved replays (masked), newest first |
+| `GET` | `/api/reviews?verdict=&limit=` | Every review, newest first (the answers a comparison is made of) |
+| `POST` | `/api/comparisons/plan` | `cases` (`execution_id`, `node_name`, `run_index`) and 2 to 4 `variants` (`provider`, `model`, optional `system_prompt` and `label`). Calls no model: returns `calls`, `max_calls`, `within_limit`, and for each case whether it has a prompt and where it comes from |
+| `POST` | `/api/comparisons` | The same body plus `name` and `confirm_calls`, which must equal the number of calls. `409` when it doesn't, when the calls are over `REPLAY_MAX_CALLS`, or while replay is off. Starts the calls in the background (`202`) |
+| `GET` | `/api/comparisons` | Saved comparisons, newest first, with `status` (`running`, `done`, `interrupted`) and `calls_done` / `calls_planned` |
+| `GET` / `DELETE` | `/api/comparisons/:id` | One comparison with its `replays` (one per case and `variant_index`); delete removes it and its replays |
 | `GET` | `/api/error-groups/state` | Every error group's `status` (`open`/`fixed`), `fixed_at`, first and last seen, and alert state; `alerts` says whether alerts are on |
 | `PUT` | `/api/error-groups/state` | `error_signature`, `failed_node`, `fixed` (true: mark fixed; false: open again, no alert) |
 | `GET` | `/api/n8n/execution/:id` | Calls `GET ${N8N_BASE_URL}/api/v1/executions/:id?includeData=true` with `X-N8N-API-KEY` server-side and returns a normalized inspection. `?raw=true` adds the raw payload. |
@@ -153,6 +159,14 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
   5. In `.env`, set `REPLAY_WEBHOOK_URL=http://n8n:5678/webhook/telescope-replay`, `REPLAY_WEBHOOK_TOKEN` to the credential's value, and `READ_TOKEN`. Put the same read token in the panel's *Read token* option, then restart the sidecar.
 
   The workflow is recognised by its webhook path (`telescope-replay`, or the path in `REPLAY_WEBHOOK_URL` if you changed it).
+
+**Compare.** The panel's **Compare** view replays several saved AI answers with 2 to 4 variants at once, through the same Telescope Replay workflow: one model call per answer and variant, no tools, never the workflow.
+
+- **Answers**: every reviewed answer is listed, and *Add to comparison* in the drawer adds any other one. Tick the ones to use.
+- **Variants**: each is a provider and model, and optionally a system prompt that replaces every answer's own (empty keeps it). The user prompt is always the answer's own.
+- **Calls are counted and confirmed first.** *Run comparison…* asks the sidecar for a plan, which calls nothing, and shows *answers × variants = N model calls (limit L)*. It also says which answers have no prompt any more (they make no call) and which come from a review's masked copy. Nothing runs until you confirm, and the sidecar refuses to start unless the confirmed number matches its own count and is within `REPLAY_MAX_CALLS` (20).
+- **Results**: one row per answer, the original answer first, then each variant's answer with its input and output tokens, time and error, and totals per variant. The calls run two at a time in the sidecar, and the view fills in as they finish.
+- **Saved**: each comparison is saved with its replays (prompts and answers masked) and listed under *Saved comparisons*, where it can be opened or deleted. One left running when the sidecar stopped is marked `interrupted`. Comparisons follow `RETENTION_DAYS`, and they are never counted as runs.
 
 **Alerts.** Set `ALERT_WEBHOOK_URL` to an n8n webhook (import `n8n-templates/error-group-alert.json`) and the sidecar POSTs to it once when an error group first appears (`error_group.new`), and once when a group marked fixed fails again (`error_group.returned`). Repeats of an open group never alert. Groups that exist when alerts are first turned on, or when the grouping rules change, are recorded as open without alerts. A failure that happened before the group was marked fixed, but was reported late, doesn't reopen it. Each alert waits `ALERT_DELAY_MS` (60 s) before it's sent. If in that time the failure moved to another group (its description arrived later) or turned out to be a manual or sub-workflow run, the alert is dropped. Pending alerts are stored in the database, so a restart doesn't lose them. A failed delivery is retried after 1, 2, 4 and 8 minutes, then given up. The body:
 
@@ -238,6 +252,7 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `REPLAY_WEBHOOK_TOKEN` | — | Sent as `X-Replay-Token`; the webhook's Header Auth credential checks it |
 | `REPLAY_TIMEOUT_SECONDS` | `120` | How long one replayed model call may take |
 | `REPLAY_MAX_OUTPUT_TOKENS` | `2048` | Longest answer a replay asks for |
+| `REPLAY_MAX_CALLS` | `20` | Most model calls one comparison may make (answers × variants) |
 
 `docker-compose.yml` passes every variable above to the sidecar, and `.env.example` explains each one. A variable left empty or unset keeps the default, except `CORRELATION_ID_PATHS`: unset uses the default, and empty turns it off. A test fails if the sidecar reads a variable that compose does not pass.
 
@@ -281,7 +296,7 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 
 **n8n traces.** On startup the sidecar adds the `has_trace_event` and `trace_json` columns and the `trace_nodes` table; existing rows are kept and are not changed. `GET /api/executions/:id` now also returns `trace_nodes` (empty for runs without a trace). To send traces, n8n needs the `N8N_OTEL_*` variables from `docker-compose.yml` and a restart. Token counts read from a trace are marked `trace` and never replace a count the workflow sent.
 
-**Replay.** On startup the sidecar adds the `replays` table; nothing existing changes.
+**Replay and Compare.** On startup the sidecar adds the `replays` and `comparisons` tables; nothing existing changes.
 
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 

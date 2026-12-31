@@ -17,8 +17,27 @@ import {
   useStyles2,
 } from '@grafana/ui';
 import { SidecarError, type SidecarClient } from '../api';
-import { formatDuration, formatNumber, formatTimestamp, n8nLink, outcomeColor, replayableRequest, shortNodeType, statusColor } from '../format';
-import type { ExecutionRow, InspectedNode, Inspection, ItemsBlock, LlmInfo, ReplayStatus, Review, WebhookPayload } from '../types';
+import {
+  formatDuration,
+  formatNumber,
+  formatTimestamp,
+  n8nLink,
+  outcomeColor,
+  replayableRequest,
+  shortNodeType,
+  statusColor,
+} from '../format';
+import type {
+  ExecutionRow,
+  InspectedNode,
+  Inspection,
+  ItemsBlock,
+  LlmInfo,
+  ReplayStatus,
+  Review,
+  WebhookPayload,
+} from '../types';
+import type { PickedStep } from './ComparePanel';
 import { ReplayBox } from './ReplayBox';
 import { ReviewBox } from './ReviewBox';
 import { ESTIMATE_NOTE, TokenCount } from './TokenCount';
@@ -32,6 +51,10 @@ interface Props {
   onClose: () => void;
   /** Shows every run with this correlation id in the panel. */
   onShowCorrelation?: (correlationId: string) => void;
+  /** Adds an AI answer to the Compare view. */
+  onPickStep?: (step: PickedStep) => void;
+  /** Answers already added (execution, node, run). */
+  pickedKeys?: string[];
 }
 
 /** How a run got its correlation id. */
@@ -53,7 +76,15 @@ const EMPTY_CHECK: Record<string, string> = {
 
 type TabId = 'nodes' | 'llm' | 'webhook' | 'telemetry';
 
-export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, onClose, onShowCorrelation }) => {
+export const ExecutionDrawer: React.FC<Props> = ({
+  row,
+  client,
+  n8nPublicUrl,
+  onClose,
+  onShowCorrelation,
+  onPickStep,
+  pickedKeys,
+}) => {
   const styles = useStyles2(getStyles);
   const [tab, setTab] = useState<TabId>('nodes');
   type Result = { id: string; data: Inspection | null; error: { message: string; status: number } | null };
@@ -79,7 +110,10 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
           setResult({
             id: executionId,
             data: null,
-            error: { message: e instanceof Error ? e.message : String(e), status: e instanceof SidecarError ? e.status : 0 },
+            error: {
+              message: e instanceof Error ? e.message : String(e),
+              status: e instanceof SidecarError ? e.status : 0,
+            },
           });
         }
       });
@@ -114,24 +148,34 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
       .then(setReplayStatus)
       .catch((e: unknown) => {
         if (!ac.signal.aborted) {
-          setReplayStatus({ enabled: false, reason: `Replay is not available: ${e instanceof Error ? e.message : String(e)}`, providers: [], max_output_tokens: 0 });
+          setReplayStatus({
+            enabled: false,
+            reason: `Replay is not available: ${e instanceof Error ? e.message : String(e)}`,
+            providers: [],
+            max_output_tokens: 0,
+          });
         }
       });
     return () => ac.abort();
   }, [client]);
 
   const reviewKey = (node: string, runIndex: number) => `${node}\u0000${runIndex}`;
-  const reviewFor = (node: string, runIndex: number) => reviews?.items.find((r) => reviewKey(r.node_name, r.run_index) === reviewKey(node, runIndex));
+  const reviewFor = (node: string, runIndex: number) =>
+    reviews?.items.find((r) => reviewKey(r.node_name, r.run_index) === reviewKey(node, runIndex));
   const onReviewChange = (node: string, runIndex: number) => (saved: Review | null) =>
     setReviewState((prev) => {
-      const others = (prev && prev.id === executionId ? prev.items : []).filter((r) => reviewKey(r.node_name, r.run_index) !== reviewKey(node, runIndex));
+      const others = (prev && prev.id === executionId ? prev.items : []).filter(
+        (r) => reviewKey(r.node_name, r.run_index) !== reviewKey(node, runIndex)
+      );
       return { id: executionId!, items: saved ? [...others, saved] : others, error: null };
     });
 
   const link = n8nLink({ ...row, n8n_url: data?.n8n_url ?? row.n8n_url }, n8nPublicUrl);
   const llmNodes = useMemo(() => (data?.nodes ?? []).filter((n) => n.llm), [data]);
   // Reviews whose answer is not in what n8n returned (n8n deleted the run's data): shown from the saved copy.
-  const savedOnly = (reviews?.items ?? []).filter((r) => !llmNodes.some((n) => n.name === r.node_name && n.run_index === r.run_index));
+  const savedOnly = (reviews?.items ?? []).filter(
+    (r) => !llmNodes.some((n) => n.name === r.node_name && n.run_index === r.run_index)
+  );
   const approx = data?.llm_summary.tokens_estimated ? '~' : '';
   const timeline = useMemo(() => {
     const nodes = data?.nodes ?? [];
@@ -191,7 +235,14 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
       )}
       <div className={styles.actions}>
         {link && (
-          <LinkButton href={link} target="_blank" rel="noopener noreferrer" icon="external-link-alt" size="sm" variant="primary">
+          <LinkButton
+            href={link}
+            target="_blank"
+            rel="noopener noreferrer"
+            icon="external-link-alt"
+            size="sm"
+            variant="primary"
+          >
             Open in n8n
           </LinkButton>
         )}
@@ -206,8 +257,20 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
 
   const tabs = (
     <TabsBar>
-      <Tab label="Nodes" active={tab === 'nodes'} onChangeTab={() => setTab('nodes')} counter={data?.nodes.length ?? null} icon="sitemap" />
-      <Tab label="LLM" active={tab === 'llm'} onChangeTab={() => setTab('llm')} counter={data?.llm_summary.calls || null} icon="ai" />
+      <Tab
+        label="Nodes"
+        active={tab === 'nodes'}
+        onChangeTab={() => setTab('nodes')}
+        counter={data?.nodes.length ?? null}
+        icon="sitemap"
+      />
+      <Tab
+        label="LLM"
+        active={tab === 'llm'}
+        onChangeTab={() => setTab('llm')}
+        counter={data?.llm_summary.calls || null}
+        icon="ai"
+      />
       <Tab label="Webhook" active={tab === 'webhook'} onChangeTab={() => setTab('webhook')} icon="link" />
       <Tab label="Telemetry" active={tab === 'telemetry'} onChangeTab={() => setTab('telemetry')} icon="database" />
     </TabsBar>
@@ -234,7 +297,10 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
         )}
 
         {error && tab !== 'telemetry' && tab !== 'webhook' && (
-          <Alert severity={error.status === 404 ? 'warning' : 'error'} title={error.status === 404 ? 'Execution data no longer in n8n' : 'Could not load execution details'}>
+          <Alert
+            severity={error.status === 404 ? 'warning' : 'error'}
+            title={error.status === 404 ? 'Execution data no longer in n8n' : 'Could not load execution details'}
+          >
             {error.message}
             {error.status === 404 && ' The sidecar still has the telemetry record; see the Telemetry tab.'}
           </Alert>
@@ -243,11 +309,16 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
         {tab === 'nodes' && data && (
           <>
             {data.execution.error && (
-              <Alert severity="error" title={`Failed at ${data.execution.error.node ?? data.execution.last_node_executed ?? 'unknown node'}`}>
+              <Alert
+                severity="error"
+                title={`Failed at ${data.execution.error.node ?? data.execution.last_node_executed ?? 'unknown node'}`}
+              >
                 {data.execution.error.message}
               </Alert>
             )}
-            {data.nodes.length === 0 && <div className={styles.muted}>n8n returned no node run data for this execution.</div>}
+            {data.nodes.length === 0 && (
+              <div className={styles.muted}>n8n returned no node run data for this execution.</div>
+            )}
             {data.nodes.map((n, i) => (
               <NodeCard key={`${n.name}-${n.run_index}`} node={n} index={i} t0={timeline.t0} span={timeline.span} />
             ))}
@@ -259,7 +330,10 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
             <div className={styles.llmSummary}>
               <SummaryItem label="LLM calls" value={String(data.llm_summary.calls)} />
               <SummaryItem label="Prompt tokens" value={`${approx}${formatNumber(data.llm_summary.prompt_tokens)}`} />
-              <SummaryItem label="Response tokens" value={`${approx}${formatNumber(data.llm_summary.completion_tokens)}`} />
+              <SummaryItem
+                label="Response tokens"
+                value={`${approx}${formatNumber(data.llm_summary.completion_tokens)}`}
+              />
               {data.llm_summary.reasoning_tokens !== null && data.llm_summary.reasoning_tokens !== undefined && (
                 <SummaryItem label="Reasoning tokens" value={formatNumber(data.llm_summary.reasoning_tokens)} />
               )}
@@ -270,7 +344,9 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 ~ {ESTIMATE_NOTE}
               </div>
             )}
-            {llmNodes.length === 0 && <div className={styles.muted}>No AI / LangChain nodes detected in this execution.</div>}
+            {llmNodes.length === 0 && (
+              <div className={styles.muted}>No AI / LangChain nodes detected in this execution.</div>
+            )}
             {llmNodes.map((n) => (
               <div key={`${n.name}-${n.run_index}`} className={styles.llmCard}>
                 <div className={styles.llmHeader}>
@@ -307,7 +383,28 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                     onChange={onReviewChange(n.name, n.run_index)}
                   />
                 )}
-                {executionId && <ReplayBox executionId={executionId} nodeName={n.name} runIndex={n.run_index} status={replayStatus} client={client} />}
+                {executionId && (
+                  <ReplayBox
+                    executionId={executionId}
+                    nodeName={n.name}
+                    runIndex={n.run_index}
+                    status={replayStatus}
+                    client={client}
+                    onAddToComparison={
+                      onPickStep &&
+                      (() =>
+                        onPickStep({
+                          execution_id: executionId,
+                          node_name: n.name,
+                          run_index: n.run_index,
+                          workflow_name: data?.execution.workflow_name ?? row.workflow_name,
+                          model: n.llm!.model,
+                          prompt: n.llm!.prompt,
+                        }))
+                    }
+                    added={pickedKeys?.includes(`${executionId}\u0000${n.name}\u0000${n.run_index}`)}
+                  />
+                )}
               </div>
             ))}
           </>
@@ -338,7 +435,26 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                   client={client}
                   onChange={onReviewChange(r.node_name, r.run_index)}
                 />
-                <ReplayBox executionId={executionId} nodeName={r.node_name} runIndex={r.run_index} status={replayStatus} client={client} />
+                <ReplayBox
+                  executionId={executionId}
+                  nodeName={r.node_name}
+                  runIndex={r.run_index}
+                  status={replayStatus}
+                  client={client}
+                  onAddToComparison={
+                    onPickStep &&
+                    (() =>
+                      onPickStep({
+                        execution_id: executionId,
+                        node_name: r.node_name,
+                        run_index: r.run_index,
+                        workflow_name: r.workflow_name,
+                        model: r.model,
+                        prompt: r.prompt,
+                      }))
+                  }
+                  added={pickedKeys?.includes(`${executionId}\u0000${r.node_name}\u0000${r.run_index}`)}
+                />
               </div>
             ))}
           </div>
@@ -350,7 +466,9 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
         )}
 
         {tab === 'webhook' && executionId && <WebhookTab executionId={executionId} client={client} />}
-        {tab === 'webhook' && !executionId && <div className={styles.muted}>This telemetry record has no n8n execution id.</div>}
+        {tab === 'webhook' && !executionId && (
+          <div className={styles.muted}>This telemetry record has no n8n execution id.</div>
+        )}
 
         {tab === 'telemetry' && (
           <div className={styles.telemetry}>
@@ -364,7 +482,12 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
               <dt>Outcome tag</dt>
               <dd data-testid="telemetry-outcome">
                 {row.outcome_tag ?? '—'}
-                {row.outcome_tag && row.outcome_tag_source && <span className={styles.muted}> ({TAG_SOURCE[row.outcome_tag_source] ?? row.outcome_tag_source})</span>}
+                {row.outcome_tag && row.outcome_tag_source && (
+                  <span className={styles.muted}>
+                    {' '}
+                    ({TAG_SOURCE[row.outcome_tag_source] ?? row.outcome_tag_source})
+                  </span>
+                )}
               </dd>
               <dt>Empty result</dt>
               <dd data-testid="telemetry-empty-result">
@@ -375,7 +498,8 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 ) : (
                   row.empty_result.map((f, i) => (
                     <div key={`${f.check}:${f.node}:${i}`}>
-                      <span className={styles.mono}>{f.node}</span>: {f.reason} <span className={styles.muted}>({EMPTY_CHECK[f.check] ?? f.check})</span>
+                      <span className={styles.mono}>{f.node}</span>: {f.reason}{' '}
+                      <span className={styles.muted}>({EMPTY_CHECK[f.check] ?? f.check})</span>
                     </div>
                   ))
                 )}
@@ -404,7 +528,12 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
               <dd>{formatDuration(row.duration_ms)}</dd>
               <dt>Tokens</dt>
               <dd>
-                <TokenCount total={row.token_count} estimated={row.token_count_estimated} source={row.token_count_source} testId="telemetry-tokens" />
+                <TokenCount
+                  total={row.token_count}
+                  estimated={row.token_count_estimated}
+                  source={row.token_count_source}
+                  testId="telemetry-tokens"
+                />
               </dd>
               <dt>Mode</dt>
               <dd>{row.mode ?? '—'}</dd>
@@ -415,7 +544,12 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
                 {correlationId ? (
                   <>
                     <span className={styles.mono}>{correlationId}</span>
-                    {row.correlation_source && <span className={styles.muted}> ({CORRELATION_SOURCE[row.correlation_source] ?? row.correlation_source})</span>}
+                    {row.correlation_source && (
+                      <span className={styles.muted}>
+                        {' '}
+                        ({CORRELATION_SOURCE[row.correlation_source] ?? row.correlation_source})
+                      </span>
+                    )}
                   </>
                 ) : (
                   '—'
@@ -423,7 +557,13 @@ export const ExecutionDrawer: React.FC<Props> = ({ row, client, n8nPublicUrl, on
               </dd>
               <dt>Sources</dt>
               <dd data-testid="telemetry-sources">
-                {[row.has_error_event && 'Error Trigger', row.has_run_event && 'run telemetry', row.has_trace_event && 'n8n trace'].filter(Boolean).join(' + ') || '—'}
+                {[
+                  row.has_error_event && 'Error Trigger',
+                  row.has_run_event && 'run telemetry',
+                  row.has_trace_event && 'n8n trace',
+                ]
+                  .filter(Boolean)
+                  .join(' + ') || '—'}
               </dd>
             </dl>
             {row.metadata !== null && row.metadata !== undefined && (
@@ -476,8 +616,9 @@ const WebhookTab: React.FC<{ executionId: string; client: SidecarClient }> = ({ 
   if (!p) {
     return (
       <div className={styles.muted}>
-        No webhook data is stored for this execution. It is captured for webhook-triggered runs shortly after the sidecar records them; runs
-        started another way (schedule, manual, sub-workflow), or recorded before this feature, have none.
+        No webhook data is stored for this execution. It is captured for webhook-triggered runs shortly after the
+        sidecar records them; runs started another way (schedule, manual, sub-workflow), or recorded before this
+        feature, have none.
       </div>
     );
   }
@@ -494,13 +635,19 @@ const WebhookTab: React.FC<{ executionId: string; client: SidecarClient }> = ({ 
         {p.method && <Badge text={p.method} color="blue" />}
         <span className={styles.mono}>{p.webhook_url ?? '(no webhook URL recorded)'}</span>
         <div className={styles.actions}>
-          <ClipboardButton getText={() => JSON.stringify(replayableRequest(p), null, 2)} size="sm" variant="primary" icon="copy">
+          <ClipboardButton
+            getText={() => JSON.stringify(replayableRequest(p), null, 2)}
+            size="sm"
+            variant="primary"
+            icon="copy"
+          >
             Copy JSON
           </ClipboardButton>
         </div>
       </div>
       <div className={styles.muted}>
-        From node “{p.node_name ?? 'unknown'}” · captured {formatTimestamp(p.captured_at)} · auth headers removed, passwords and tokens masked
+        From node “{p.node_name ?? 'unknown'}” · captured {formatTimestamp(p.captured_at)} · auth headers removed,
+        passwords and tokens masked
       </div>
       {p.truncated && (
         <Alert severity="warning" title="Body truncated">
@@ -508,7 +655,9 @@ const WebhookTab: React.FC<{ executionId: string; client: SidecarClient }> = ({ 
         </Alert>
       )}
       {sections
-        .filter(([, v]) => v !== null && v !== undefined && !(typeof v === 'object' && Object.keys(v as object).length === 0))
+        .filter(
+          ([, v]) => v !== null && v !== undefined && !(typeof v === 'object' && Object.keys(v as object).length === 0)
+        )
         .map(([label, v]) => (
           <Section key={label} label={label}>
             {typeof v === 'object' ? <JsonView value={v} open={2} /> : <pre className={styles.pre}>{String(v)}</pre>}
@@ -518,7 +667,12 @@ const WebhookTab: React.FC<{ executionId: string; client: SidecarClient }> = ({ 
   );
 };
 
-const NodeCard: React.FC<{ node: InspectedNode; index: number; t0: number; span: number }> = ({ node, index, t0, span }) => {
+const NodeCard: React.FC<{ node: InspectedNode; index: number; t0: number; span: number }> = ({
+  node,
+  index,
+  t0,
+  span,
+}) => {
   const styles = useStyles2(getStyles);
   const [open, setOpen] = useState(node.status === 'error');
   const left = node.start_time !== null ? ((node.start_time - t0) / span) * 100 : 0;
@@ -543,7 +697,10 @@ const NodeCard: React.FC<{ node: InspectedNode; index: number; t0: number; span:
         />
       ) : null}
       <span className={styles.nodeBar} aria-hidden>
-        <span className={cx(styles.nodeBarFill, node.status === 'error' && styles.nodeBarError)} style={{ left: `${left}%`, width: `${Math.min(w, 100 - left)}%` }} />
+        <span
+          className={cx(styles.nodeBarFill, node.status === 'error' && styles.nodeBarError)}
+          style={{ left: `${left}%`, width: `${Math.min(w, 100 - left)}%` }}
+        />
       </span>
       <span className={styles.nodeTime}>{formatDuration(node.execution_time_ms)}</span>
     </div>
@@ -556,7 +713,11 @@ const NodeCard: React.FC<{ node: InspectedNode; index: number; t0: number; span:
           {node.error.description}
         </Alert>
       )}
-      {node.start_time !== null && <div className={styles.muted}>Started {formatTimestamp(node.start_time)} (+{formatDuration(node.start_time - t0)})</div>}
+      {node.start_time !== null && (
+        <div className={styles.muted}>
+          Started {formatTimestamp(node.start_time)} (+{formatDuration(node.start_time - t0)})
+        </div>
+      )}
       {node.llm && (node.llm.prompt || node.llm.response) && (
         <Section label={`LLM${node.llm.model ? ` · ${node.llm.model}` : ''}`}>
           <TextBlock label="Prompt" text={node.llm.prompt} />
@@ -576,7 +737,10 @@ const ItemsSection: React.FC<{ label: string; blocks: ItemsBlock[] }> = ({ label
   return (
     <div className={styles.items}>
       <button type="button" className={styles.itemsToggle} onClick={() => setOpen(!open)} aria-expanded={open}>
-        {open ? '▾' : '▸'} {label} <span className={styles.muted}>({total} item{total === 1 ? '' : 's'})</span>
+        {open ? '▾' : '▸'} {label}{' '}
+        <span className={styles.muted}>
+          ({total} item{total === 1 ? '' : 's'})
+        </span>
       </button>
       {open &&
         (blocks.length === 0 ? (
@@ -590,7 +754,11 @@ const ItemsSection: React.FC<{ label: string; blocks: ItemsBlock[] }> = ({ label
                 </div>
               )}
               <JsonView value={b.items} open={2} />
-              {b.truncated && <div className={styles.muted}>Showing {b.items.length} of {b.total} items (MAX_ITEMS_PER_NODE).</div>}
+              {b.truncated && (
+                <div className={styles.muted}>
+                  Showing {b.items.length} of {b.total} items (MAX_ITEMS_PER_NODE).
+                </div>
+              )}
             </div>
           ))
         ))}
@@ -603,7 +771,13 @@ const JsonView: React.FC<{ value: unknown; open?: number }> = ({ value, open = 1
   return (
     <div className={styles.json}>
       <div className={styles.jsonActions}>
-        <ClipboardButton getText={() => JSON.stringify(value, null, 2)} size="sm" variant="secondary" fill="text" icon="copy">
+        <ClipboardButton
+          getText={() => JSON.stringify(value, null, 2)}
+          size="sm"
+          variant="secondary"
+          fill="text"
+          icon="copy"
+        >
           Copy JSON
         </ClipboardButton>
       </div>
@@ -653,7 +827,14 @@ const getStyles = (theme: GrafanaTheme2) => ({
   }),
   header: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(1), paddingRight: theme.spacing(4) }),
   title: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(1), fontSize: theme.typography.h4.fontSize }),
-  subtitle: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(1), flexWrap: 'wrap', color: theme.colors.text.secondary, fontSize: theme.typography.bodySmall.fontSize }),
+  subtitle: css({
+    display: 'flex',
+    alignItems: 'center',
+    gap: theme.spacing(1),
+    flexWrap: 'wrap',
+    color: theme.colors.text.secondary,
+    fontSize: theme.typography.bodySmall.fontSize,
+  }),
   actions: css({ display: 'flex', gap: theme.spacing(1), marginLeft: 'auto' }),
   content: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(1), paddingTop: theme.spacing(2) }),
   loading: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(1), color: theme.colors.text.secondary }),
@@ -682,9 +863,20 @@ const getStyles = (theme: GrafanaTheme2) => ({
     borderRadius: theme.shape.radius.pill,
     overflow: 'hidden',
   }),
-  nodeBarFill: css({ position: 'absolute', top: 0, bottom: 0, background: theme.colors.primary.main, borderRadius: theme.shape.radius.pill }),
+  nodeBarFill: css({
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    background: theme.colors.primary.main,
+    borderRadius: theme.shape.radius.pill,
+  }),
   nodeBarError: css({ background: theme.colors.error.main }),
-  nodeTime: css({ minWidth: 64, textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: theme.colors.text.secondary }),
+  nodeTime: css({
+    minWidth: 64,
+    textAlign: 'right',
+    fontVariantNumeric: 'tabular-nums',
+    color: theme.colors.text.secondary,
+  }),
   items: css({ marginTop: theme.spacing(1) }),
   itemsToggle: css({
     background: 'none',
@@ -734,7 +926,11 @@ const getStyles = (theme: GrafanaTheme2) => ({
     borderRadius: theme.shape.radius.default,
   }),
   summaryValue: css({ fontSize: theme.typography.h4.fontSize, fontVariantNumeric: 'tabular-nums' }),
-  llmCard: css({ padding: theme.spacing(1.5), border: `1px solid ${theme.colors.border.weak}`, borderRadius: theme.shape.radius.default }),
+  llmCard: css({
+    padding: theme.spacing(1.5),
+    border: `1px solid ${theme.colors.border.weak}`,
+    borderRadius: theme.shape.radius.default,
+  }),
   llmHeader: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(1), flexWrap: 'wrap' }),
   telemetry: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(1) }),
   dl: css({

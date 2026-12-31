@@ -11,7 +11,7 @@ import { SAFE_ID, UpstreamError, n8nExecutionUrl, type N8nClient } from './n8n.j
 import { ValidationError, normalizeErrorPayload, normalizeRunPayload, parseTime } from './normalize.js';
 import { MAX_TRACE_BODY_BYTES, decodeTraceRequest } from './otlp.js';
 import { groupSpans, traceEvent, traceModeOf } from './traces.js';
-import type { ExecutionRow, TelemetryEvent } from './types.js';
+import type { Comparison, ComparisonCase, ComparisonVariant, ExecutionRow, Replay, TelemetryEvent } from './types.js';
 import { HelperRunFilter, REPLAY_PATH, WorkflowCatalog, webhookPathOf } from './workflows.js';
 import { REPLAY_PROVIDERS, callReplayWebhook, sourceFromInspection, sourceFromReview, type ReplayProvider, type ReplaySource } from './replay.js';
 
@@ -121,6 +121,43 @@ const stepQuerySchema = {
   type: 'object',
   required: ['node_name', 'run_index'],
   properties: { node_name: { type: 'string', minLength: 1, maxLength: 512 }, run_index: { type: 'integer', minimum: 0, maximum: 100000 } },
+} as const;
+
+const caseSchema = {
+  type: 'object',
+  required: ['execution_id', 'node_name', 'run_index'],
+  additionalProperties: false,
+  properties: {
+    execution_id: { type: 'string', minLength: 1, maxLength: 64 },
+    node_name: { type: 'string', minLength: 1, maxLength: 512 },
+    run_index: { type: 'integer', minimum: 0, maximum: 100000 },
+  },
+} as const;
+
+const variantSchema = {
+  type: 'object',
+  required: ['provider', 'model'],
+  additionalProperties: false,
+  properties: {
+    label: { type: 'string', maxLength: 80 },
+    provider: { type: 'string', enum: [...REPLAY_PROVIDERS] },
+    model: { type: 'string', minLength: 1, maxLength: 200 },
+    // replaces each case's own system prompt; null or absent keeps it
+    system_prompt: { anyOf: [{ type: 'string', maxLength: 200000 }, { type: 'null' }] },
+  },
+} as const;
+
+const comparisonBodySchema = {
+  type: 'object',
+  required: ['cases', 'variants'],
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string', maxLength: 200 },
+    cases: { type: 'array', minItems: 1, maxItems: 100, items: caseSchema },
+    variants: { type: 'array', minItems: 2, maxItems: 4, items: variantSchema },
+    // the number of calls the user confirmed: must match, so nothing runs that was not shown
+    confirm_calls: { type: 'integer', minimum: 0 },
+  },
 } as const;
 
 const replayBodySchema = {
@@ -285,6 +322,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       replay_source: 'GET /api/executions/:executionId/replay-source?node_name=&run_index=',
       replay: 'POST /api/replay (one model call through the Telescope Replay webhook; needs READ_TOKEN)',
       replays: 'GET /api/executions/:executionId/replays?node_name=&run_index=',
+      all_reviews: 'GET /api/reviews?verdict=&limit=',
+      comparisons: 'POST /api/comparisons/plan, POST|GET /api/comparisons, GET|DELETE /api/comparisons/:id',
       error_group_state: 'GET|PUT /api/error-groups/state',
     },
   }));
@@ -694,29 +733,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return { items: await store.replays(id, q.node_name !== undefined ? { node_name: q.node_name, run_index: q.run_index! } : undefined) };
     });
 
-    api.post('/api/replay', { schema: { body: replayBodySchema } }, async (req, reply) => {
-      const reason = replayDisabledReason(config);
-      if (reason !== null) {
-        return reply.code(409).send({ error: 'replay_off', message: reason });
-      }
-      const b = req.body as { execution_id: string; node_name: string; run_index: number; provider?: ReplayProvider; model?: string; system_prompt?: string; user_prompt?: string };
-      const src = await replaySource(b.execution_id, b.node_name, b.run_index);
-      if (!src) {
-        return noSource(reply);
-      }
-      const provider = b.provider ?? src.provider;
-      const model = b.model?.trim() || src.model;
-      if (!provider) {
-        throw new ValidationError(`Pick the provider of model "${model ?? '?'}": ${REPLAY_PROVIDERS.join(' or ')}`);
-      }
-      if (!model) {
-        throw new ValidationError('Give the model to replay with');
-      }
-      const system_prompt = b.system_prompt ?? src.system_prompt;
-      const user_prompt = b.user_prompt ?? src.user_prompt;
-      if (!user_prompt.trim()) {
-        throw new ValidationError('The user prompt is empty: there is nothing to replay');
-      }
+    /** One model call for one AI step, saved masked. Returns the saved replay and the model's own answer. */
+    const replayStep = async (
+      src: ReplaySource,
+      call: { provider: ReplayProvider; model: string; system_prompt: string; user_prompt: string },
+      part?: { comparison_id: string; variant_index: number }
+    ): Promise<{ saved: Replay; answer: string | null }> => {
+      const { provider, model, system_prompt, user_prompt } = call;
       const answer = await callReplayWebhook(
         { url: config.replayWebhookUrl!, token: config.replayWebhookToken!, timeoutMs: config.replayTimeoutMs, fetchImpl: deps.replayFetch },
         { provider, model, system_prompt, user_prompt, max_output_tokens: config.replayMaxOutputTokens }
@@ -742,10 +765,169 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         original_model: src.model,
         original_answer: src.original_answer,
         original_tools: src.original_tools,
+        comparison_id: part?.comparison_id ?? null,
+        variant_index: part?.variant_index ?? null,
       });
-      req.log.info({ replay: saved.id, execution_id: saved.execution_id, provider, model, ok: answer.error === null }, 'replayed an AI step');
+      app.log.info({ replay: saved.id, execution_id: saved.execution_id, comparison: part?.comparison_id, provider, model, ok: answer.error === null }, 'replayed an AI step');
+      return { saved, answer: answer.answer };
+    };
+
+    api.post('/api/replay', { schema: { body: replayBodySchema } }, async (req, reply) => {
+      const reason = replayDisabledReason(config);
+      if (reason !== null) {
+        return reply.code(409).send({ error: 'replay_off', message: reason });
+      }
+      const b = req.body as { execution_id: string; node_name: string; run_index: number; provider?: ReplayProvider; model?: string; system_prompt?: string; user_prompt?: string };
+      const src = await replaySource(b.execution_id, b.node_name, b.run_index);
+      if (!src) {
+        return noSource(reply);
+      }
+      const provider = b.provider ?? src.provider;
+      const model = b.model?.trim() || src.model;
+      if (!provider) {
+        throw new ValidationError(`Pick the provider of model "${model ?? '?'}": ${REPLAY_PROVIDERS.join(' or ')}`);
+      }
+      if (!model) {
+        throw new ValidationError('Give the model to replay with');
+      }
+      const system_prompt = b.system_prompt ?? src.system_prompt;
+      const user_prompt = b.user_prompt ?? src.user_prompt;
+      if (!user_prompt.trim()) {
+        throw new ValidationError('The user prompt is empty: there is nothing to replay');
+      }
+      const { saved, answer } = await replayStep(src, { provider, model, system_prompt, user_prompt });
       // the answer as the model gave it; the saved copy is masked
-      return { ...saved, system_prompt, user_prompt, answer: answer.answer, notes: src.notes };
+      return { ...saved, system_prompt, user_prompt, answer, notes: src.notes };
+    });
+
+    // ------------------------------------------------------------ comparisons (cost money: needs READ_TOKEN)
+    // Saved AI steps x 2 to 4 variants (a model, and optionally a system prompt). The user confirms the count first.
+    api.get('/api/reviews', { schema: { querystring: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 1000 }, verdict: { type: 'string', enum: ['good', 'bad'] } } } } }, async (req) => {
+      const q = req.query as { limit?: number; verdict?: 'good' | 'bad' };
+      return { items: await store.allReviews(q) };
+    });
+
+    type ComparisonBody = { name?: string; cases: ComparisonCase[]; variants: Array<Partial<ComparisonVariant> & { provider: ReplayProvider; model: string }>; confirm_calls?: number };
+    const planOf = (b: ComparisonBody) => {
+      const seen = new Set<string>();
+      const cases = b.cases.filter((c) => {
+        const key = `${c.execution_id}\u0000${c.node_name}\u0000${c.run_index}`;
+        if (seen.has(key) || !SAFE_ID.test(c.execution_id)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
+      const variants: ComparisonVariant[] = b.variants.map((v, i) => ({
+        label: v.label?.trim() || String.fromCharCode(65 + i),
+        provider: v.provider,
+        model: v.model.trim(),
+        system_prompt: typeof v.system_prompt === 'string' && v.system_prompt.trim() ? v.system_prompt : null,
+      }));
+      if (variants.some((v) => !v.model)) {
+        throw new ValidationError('Every variant needs a model');
+      }
+      return { cases, variants, calls: cases.length * variants.length, max_calls: config.replayMaxCalls };
+    };
+
+    api.post('/api/comparisons/plan', { schema: { body: comparisonBodySchema } }, async (req) => {
+      const plan = planOf(req.body as ComparisonBody);
+      // which cases have a prompt to replay, and where it comes from (reading it costs nothing)
+      const cases = [];
+      for (const c of plan.cases) {
+        const src = await replaySource(c.execution_id, c.node_name, c.run_index);
+        cases.push({ ...c, available: src !== null, source: src?.source ?? null, workflow_name: src?.workflow_name ?? null, model: src?.model ?? null });
+      }
+      const reason = replayDisabledReason(config);
+      return { calls: plan.calls, max_calls: plan.max_calls, within_limit: plan.calls <= plan.max_calls, enabled: reason === null, reason, cases, variants: plan.variants };
+    });
+
+    const running = new Set<string>();
+    let closing = false;
+    app.addHook('onClose', async () => {
+      closing = true;
+    });
+
+    /** Runs a comparison's calls two at a time, saving each as it finishes. Errors are saved on the replay. */
+    const runComparison = async (cmp: Comparison, variants: ComparisonVariant[]) => {
+      running.add(cmp.id);
+      let done = 0;
+      const jobs: Array<() => Promise<void>> = [];
+      for (const c of cmp.cases) {
+        let srcPromise: Promise<ReplaySource | null> | null = null;
+        const source = () => (srcPromise ??= replaySource(c.execution_id, c.node_name, c.run_index).catch(() => null));
+        variants.forEach((v, variant_index) =>
+          jobs.push(async () => {
+            const src = await source();
+            if (!src) {
+              await store.saveReplay({
+                execution_id: c.execution_id, node_name: c.node_name, run_index: c.run_index, workflow_id: null, workflow_name: null,
+                source: 'n8n', provider: v.provider, model: v.model, answer_model: null, system_prompt: null, user_prompt: null, edited: false,
+                answer: null, error: 'No prompt to replay: n8n does not have this run and no review saved a copy', input_tokens: null,
+                output_tokens: null, duration_ms: null, original_model: null, original_answer: null, original_tools: [],
+                comparison_id: cmp.id, variant_index,
+              });
+              return;
+            }
+            const system_prompt = v.system_prompt ?? src.system_prompt;
+            await replayStep(src, { provider: v.provider as ReplayProvider, model: v.model, system_prompt, user_prompt: src.user_prompt }, { comparison_id: cmp.id, variant_index });
+          })
+        );
+      }
+      const worker = async () => {
+        for (let job = jobs.shift(); job && !closing; job = jobs.shift()) {
+          try {
+            await job();
+          } catch (err) {
+            app.log.warn({ err, comparison: cmp.id }, 'comparison call failed');
+          }
+          done++;
+          await store.comparisonProgress(cmp.id, { calls_done: done }).catch(() => undefined);
+        }
+      };
+      await Promise.all([worker(), worker()]);
+      running.delete(cmp.id);
+      await store.comparisonProgress(cmp.id, { calls_done: done, status: closing && done < cmp.calls_planned ? 'interrupted' : 'done' }).catch(() => undefined);
+    };
+
+    api.post('/api/comparisons', { schema: { body: comparisonBodySchema } }, async (req, reply) => {
+      const reason = replayDisabledReason(config);
+      if (reason !== null) {
+        return reply.code(409).send({ error: 'replay_off', message: reason });
+      }
+      const b = req.body as ComparisonBody;
+      const plan = planOf(b);
+      if (plan.calls > plan.max_calls) {
+        return reply.code(409).send({
+          error: 'too_many_calls',
+          message: `This comparison would make ${plan.calls} model calls; the limit is ${plan.max_calls} (REPLAY_MAX_CALLS). Pick fewer answers or variants.`,
+        });
+      }
+      if (b.confirm_calls !== plan.calls) {
+        return reply.code(409).send({ error: 'confirm_calls', message: `Confirm the number of model calls first: this comparison makes ${plan.calls}.`, calls: plan.calls });
+      }
+      const cmp = await store.saveComparison({ name: b.name?.trim() || null, cases: plan.cases, variants: plan.variants, calls_planned: plan.calls });
+      void runComparison(cmp, plan.variants);
+      return reply.code(202).send(cmp);
+    });
+
+    api.get('/api/comparisons', async () => ({ items: await store.comparisons() }));
+
+    api.get('/api/comparisons/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const cmp = SAFE_ID.test(id) || /^[0-9a-f-]{36}$/i.test(id) ? await store.comparison(id) : null;
+      if (!cmp) {
+        return reply.code(404).send({ error: 'not_found', message: 'No such comparison' });
+      }
+      return { ...cmp, replays: await store.comparisonReplays(id) };
+    });
+
+    api.delete('/api/comparisons/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (running.has(id)) {
+        return reply.code(409).send({ error: 'running', message: 'This comparison is still running' });
+      }
+      return (await store.deleteComparison(id)) ? { deleted: true } : reply.code(404).send({ error: 'not_found', message: 'No such comparison' });
     });
   });
 

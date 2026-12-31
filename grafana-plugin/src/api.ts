@@ -1,4 +1,20 @@
-import type { ExecutionList, ExecutionQuery, Inspection, Replay, ReplayRequest, ReplaySource, ReplayStatus, Review, ReviewInput, Stats, WebhookPayload } from './types';
+import type {
+  Comparison,
+  ComparisonCase,
+  ComparisonPlan,
+  ComparisonVariant,
+  ExecutionList,
+  ExecutionQuery,
+  Inspection,
+  Replay,
+  ReplayRequest,
+  ReplaySource,
+  ReplayStatus,
+  Review,
+  ReviewInput,
+  Stats,
+  WebhookPayload,
+} from './types';
 
 export class SidecarError extends Error {
   constructor(
@@ -51,11 +67,24 @@ export class SidecarClient {
   }
 
   /** Marks an error group fixed (its next failure reopens it and sends an alert, if set up), or open again. */
-  setGroupFixed(errorSignature: string, failedNode: string | null, fixed: boolean): Promise<{ status: 'open' | 'fixed'; fixed_at: number | null }> {
-    return this.request('PUT', '/api/error-groups/state', { error_signature: errorSignature, failed_node: failedNode, fixed });
+  setGroupFixed(
+    errorSignature: string,
+    failedNode: string | null,
+    fixed: boolean
+  ): Promise<{ status: 'open' | 'fixed'; fixed_at: number | null }> {
+    return this.request('PUT', '/api/error-groups/state', {
+      error_signature: errorSignature,
+      failed_node: failedNode,
+      fixed,
+    });
   }
 
-  private async request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal
+  ): Promise<T> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (this.opts.readToken) {
       headers['X-Read-Token'] = this.opts.readToken;
@@ -65,12 +94,20 @@ export class SidecarClient {
     }
     let res: Response;
     try {
-      res = await this.doFetch(`${this.baseUrl}${path}`, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
+      res = await this.doFetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        signal,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
         throw e;
       }
-      throw new SidecarError(`Cannot reach the telemetry sidecar at ${this.baseUrl}. Check the panel's "Sidecar URL" option and the sidecar's CORS_ORIGINS.`, 0);
+      throw new SidecarError(
+        `Cannot reach the telemetry sidecar at ${this.baseUrl}. Check the panel's "Sidecar URL" option and the sidecar's CORS_ORIGINS.`,
+        0
+      );
     }
     if (!res.ok) {
       let message = `Sidecar responded with HTTP ${res.status}`;
@@ -104,7 +141,10 @@ export class SidecarClient {
   }
 
   async reviews(executionId: string, signal?: AbortSignal): Promise<Review[]> {
-    const res = await this.get<{ items?: Review[] }>(`/api/executions/${encodeURIComponent(executionId)}/reviews`, signal);
+    const res = await this.get<{ items?: Review[] }>(
+      `/api/executions/${encodeURIComponent(executionId)}/reviews`,
+      signal
+    );
     return Array.isArray(res.items) ? res.items : [];
   }
 
@@ -113,7 +153,10 @@ export class SidecarClient {
   }
 
   async deleteReview(executionId: string, nodeName: string, runIndex: number): Promise<void> {
-    await this.request('DELETE', `/api/executions/${encodeURIComponent(executionId)}/reviews${buildQueryString({ node_name: nodeName, run_index: runIndex })}`);
+    await this.request(
+      'DELETE',
+      `/api/executions/${encodeURIComponent(executionId)}/reviews${buildQueryString({ node_name: nodeName, run_index: runIndex })}`
+    );
   }
 
   /** Whether replay is set up on the sidecar, and why not. */
@@ -123,7 +166,10 @@ export class SidecarClient {
 
   /** The prompt, model and tools of one AI step, to fill the replay form. */
   replaySource(executionId: string, nodeName: string, runIndex: number, signal?: AbortSignal): Promise<ReplaySource> {
-    return this.get(`/api/executions/${encodeURIComponent(executionId)}/replay-source${buildQueryString({ node_name: nodeName, run_index: runIndex })}`, signal);
+    return this.get(
+      `/api/executions/${encodeURIComponent(executionId)}/replay-source${buildQueryString({ node_name: nodeName, run_index: runIndex })}`,
+      signal
+    );
   }
 
   /** Sends the prompt to the model once, through the Telescope Replay webhook (one model call, no tools). */
@@ -137,6 +183,45 @@ export class SidecarClient {
       signal
     );
     return Array.isArray(res.items) ? res.items : [];
+  }
+
+  /** Every review, newest first: the answers a comparison can be made of. */
+  async allReviews(signal?: AbortSignal): Promise<Review[]> {
+    const res = await this.get<{ items?: Review[] }>('/api/reviews?limit=500', signal);
+    return Array.isArray(res.items) ? res.items : [];
+  }
+
+  /** How many model calls a comparison would make, and which answers can be replayed. Calls nothing. */
+  planComparison(cases: ComparisonCase[], variants: ComparisonVariant[]): Promise<ComparisonPlan> {
+    return this.request('POST', '/api/comparisons/plan', { cases, variants });
+  }
+
+  /** Starts a comparison; confirmCalls must be the number of calls the user agreed to. */
+  startComparison(
+    name: string,
+    cases: ComparisonCase[],
+    variants: ComparisonVariant[],
+    confirmCalls: number
+  ): Promise<Comparison> {
+    return this.request('POST', '/api/comparisons', {
+      ...(name.trim() ? { name: name.trim() } : {}),
+      cases,
+      variants,
+      confirm_calls: confirmCalls,
+    });
+  }
+
+  async comparisons(signal?: AbortSignal): Promise<Comparison[]> {
+    const res = await this.get<{ items?: Comparison[] }>('/api/comparisons', signal);
+    return Array.isArray(res.items) ? res.items : [];
+  }
+
+  comparison(id: string, signal?: AbortSignal): Promise<Comparison> {
+    return this.get(`/api/comparisons/${encodeURIComponent(id)}`, signal);
+  }
+
+  async deleteComparison(id: string): Promise<void> {
+    await this.request('DELETE', `/api/comparisons/${encodeURIComponent(id)}`);
   }
 
   /** The stored webhook request of an execution, or null when none was captured. */

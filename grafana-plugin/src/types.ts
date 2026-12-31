@@ -1,4 +1,4 @@
-export type ViewMode = 'executions' | 'groups';
+export type ViewMode = 'executions' | 'groups' | 'compare';
 
 export interface InspectorOptions {
   /** URL of the telemetry sidecar as reachable from the *browser*. Supports dashboard variables. */
@@ -249,9 +249,58 @@ export interface Replay {
   original_model: string | null;
   original_answer: string | null;
   original_tools: string[];
+  comparison_id?: string | null;
+  variant_index?: number | null;
   created_at: number;
   /** Only on the answer to POST /api/replay. */
   notes?: string[];
+}
+
+/** One AI step of a run (an AI answer), as picked for a comparison. */
+export interface ComparisonCase {
+  execution_id: string;
+  node_name: string;
+  run_index: number;
+}
+
+/** A model, and optionally a system prompt that replaces each answer's own (null keeps it). */
+export interface ComparisonVariant {
+  label?: string;
+  provider: string;
+  model: string;
+  system_prompt: string | null;
+}
+
+/** What a comparison would do (POST /api/comparisons/plan): nothing is called to make it. */
+export interface ComparisonPlan {
+  calls: number;
+  max_calls: number;
+  within_limit: boolean;
+  enabled: boolean;
+  reason: string | null;
+  cases: Array<
+    ComparisonCase & {
+      available: boolean;
+      source: 'n8n' | 'masked_copy' | null;
+      workflow_name: string | null;
+      model: string | null;
+    }
+  >;
+  variants: Array<Required<ComparisonVariant>>;
+}
+
+export interface Comparison {
+  id: string;
+  name: string | null;
+  status: 'running' | 'done' | 'interrupted';
+  cases: ComparisonCase[];
+  variants: Array<Required<ComparisonVariant>>;
+  calls_planned: number;
+  calls_done: number;
+  created_at: number;
+  finished_at: number | null;
+  /** On GET /api/comparisons/:id. */
+  replays?: Replay[];
 }
 
 export interface ReplayRequest {
