@@ -11,6 +11,8 @@ node_modules/
 dist/
 
 # local data
+n8n_data/
+n8n-custom/
 data/
 *.db
 *.db-*
