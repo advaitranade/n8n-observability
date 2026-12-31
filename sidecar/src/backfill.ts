@@ -3,6 +3,9 @@ import type { N8nClient } from './n8n.js';
 import { errorEventFromExecution, normalizeN8nExecution } from './normalize.js';
 import { extractWebhookPayload } from './webhook.js';
 
+/** Empty pages in a row after which paging stops, though n8n still sends a cursor. */
+const MAX_EMPTY_PAGES = 20;
+
 export interface BackfillOptions {
   /** Import executions that started within this many days. */
   days: number;
@@ -69,6 +72,7 @@ export async function runBackfill(store: Store, n8n: N8nClient, opts: BackfillOp
 
   let cursor: string | null = null;
   let reachedCutoff = false;
+  let emptyPages = 0;
   while (!reachedCutoff && result.scanned < maxExecutions) {
     const body = await n8n.listExecutions({ limit: 250, cursor });
     const page = Array.isArray(body.data) ? body.data.filter(isObj) : [];
@@ -123,7 +127,9 @@ export async function runBackfill(store: Store, n8n: N8nClient, opts: BackfillOp
     }
     log(`scanned ${result.scanned}, imported ${result.imported} (${result.errors} failed runs)`);
     cursor = typeof body.nextCursor === 'string' && body.nextCursor ? body.nextCursor : null;
-    if (!cursor || page.length === 0) {
+    // n8n 3.x can return an empty page that still has a nextCursor: keep going, but not forever.
+    emptyPages = page.length === 0 ? emptyPages + 1 : 0;
+    if (!cursor || emptyPages >= MAX_EMPTY_PAGES) {
       break;
     }
   }

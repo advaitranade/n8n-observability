@@ -5,6 +5,9 @@ import { UpstreamError, type N8nClient } from './n8n.js';
 import { normalizeN8nExecution } from './normalize.js';
 import type { WorkflowCatalog } from './workflows.js';
 
+/** Empty pages in a row after which paging stops, though n8n still sends a cursor. */
+const MAX_EMPTY_PAGES = 20;
+
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -105,6 +108,7 @@ export class MissedRunPoller {
 
     const scannedIds = new Set<string>();
     let cursor: string | null = null;
+    let emptyPages = 0;
     let reachedCutoff = false;
     while (!reachedCutoff && result.scanned < maxPerPoll && !this.stopped) {
       const body = await this.n8n.listExecutions({ limit: 250, cursor });
@@ -122,7 +126,9 @@ export class MissedRunPoller {
       candidates.forEach((r) => scannedIds.add(String(r.id ?? '')));
       await this.consider(candidates, result, now);
       cursor = typeof body.nextCursor === 'string' && body.nextCursor ? body.nextCursor : null;
-      if (!cursor || page.length === 0) {
+      // n8n 3.x can return an empty page that still has a nextCursor: keep going, but not forever.
+      emptyPages = page.length === 0 ? emptyPages + 1 : 0;
+      if (!cursor || emptyPages >= MAX_EMPTY_PAGES) {
         break;
       }
     }

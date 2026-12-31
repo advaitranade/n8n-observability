@@ -15,7 +15,7 @@ import { decodeTraceJson, decodeTraceProtobuf, decodeTraceRequest } from '../src
 import { groupSpans, traceTokens, type TraceIdentity } from '../src/traces.js';
 import type { TraceNode } from '../src/types.js';
 
-// Spans shaped like n8n 3.7.6 sends them (modules/otel): attribute names from its otel.constants.ts and the
+// Spans shaped like n8n 3.7.6 and 3.7.9 send them (modules/otel): attribute names from its otel.constants.ts and the
 // OpenTelemetry GenAI conventions, encoded with OpenTelemetry's own OTLP serializers.
 
 const TRACE = '5b8efff798038103d269b633813fc60c';

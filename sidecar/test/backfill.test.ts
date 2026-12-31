@@ -89,6 +89,17 @@ describe('runBackfill', () => {
     await store.close();
   });
 
+  it('keeps paging past an empty page that still has a nextCursor (n8n 3.x)', async () => {
+    const { n8n, store } = setup();
+    await store.init();
+    const listExecutions = n8n.listExecutions.bind(n8n);
+    n8n.listExecutions = async (o) => (o.cursor ? listExecutions({ ...o, cursor: o.cursor === 'empty' ? null : o.cursor }) : { data: [], nextCursor: 'empty' });
+    const r = await runBackfill(store, n8n, { days: 30 });
+    expect(r).toMatchObject({ imported: 2, errors: 1 });
+    expect(await store.getByExecutionId('104')).not.toBeNull();
+    await store.close();
+  });
+
   it('can include manual runs', async () => {
     const { n8n, store } = setup();
     await store.init();

@@ -6,7 +6,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { createStore, postgresDriver, sqliteDriver } from '../src/db/index.js';
 import { SqlStore, type Driver } from '../src/db/store.js';
 import { Enricher } from '../src/enricher.js';
-import { findEmptyResults, isEmptyValue, parseResultWorkflows } from '../src/emptyResult.js';
+import { findEmptyResults, isEmptyValue, parseResultWorkflows, type ResultWorkflow } from '../src/emptyResult.js';
 import { MissedRunPoller } from '../src/missedRuns.js';
 import { createN8nClient, UpstreamError, type N8nClient } from '../src/n8n.js';
 import { normalizeErrorPayload, normalizeRunPayload } from '../src/normalize.js';
@@ -342,7 +342,7 @@ for (const d of drivers) {
     });
     afterAll(async () => store?.close());
 
-    const poller = (n8n: N8nClient, resultWorkflows = [{ workflow: 'Orders', node: null }]) => {
+    const poller = (n8n: N8nClient, resultWorkflows: ResultWorkflow[] = [{ workflow: 'Orders', node: null }]) => {
       const catalog = new WorkflowCatalog(n8n);
       const enricher = new Enricher(store, n8n, { delayMs: 0, maxAttempts: 1, captureWebhookData: true, emptyResultCheck: true, resultWorkflows, catalog });
       return new MissedRunPoller(store, n8n, catalog, enricher, { intervalMs: 300_000, lookbackMs: 86_400_000 });
@@ -413,6 +413,30 @@ for (const d of drivers) {
       };
       expect(await poller(n8n.client).pollOnce()).toMatchObject({ imported: 0, known: 1 });
       expect(await store.getByExecutionId('400')).toMatchObject({ outcome_tag: 'done', has_run_event: true });
+    });
+
+    it('keeps paging past an empty page that still has a nextCursor (n8n 3.x)', async () => {
+      const n8n = fakeN8n({ executions: [execution('450', orders, { Webhook: [j({})], 'AI Agent': [j({ output: 'x' })], 'Format Reply': [j({ reply: 'ok' })] })] });
+      const listExecutions = n8n.client.listExecutions.bind(n8n.client);
+      n8n.client.listExecutions = async (o) => (o.cursor === 'after-empty' ? listExecutions(o) : { data: [], nextCursor: 'after-empty' });
+      expect(await poller(n8n.client).pollOnce()).toMatchObject({ scanned: 1, imported: 1 });
+      expect(await store.getByExecutionId('450')).toMatchObject({ workflow_name: 'Orders', status: 'success' });
+
+      // a cursor that only ever leads to empty pages ends the poll
+      let pages = 0;
+      n8n.client.listExecutions = async () => ({ data: [], nextCursor: `c${++pages}` });
+      expect(await poller(n8n.client).pollOnce()).toMatchObject({ scanned: 0, imported: 0 });
+      expect(pages).toBe(20);
+    });
+
+    it('does not call a run empty when n8n leaves out its data for being too large (n8n 3.x)', async () => {
+      const big = { ...execution('460', orders, {}), data: undefined, dataTooLargeToDisplay: true };
+      const n8n = fakeN8n({ executions: [big] });
+      expect(await poller(n8n.client, [{ workflow: 'Orders', node: 'Format Reply' }]).pollOnce()).toMatchObject({ imported: 1 });
+      const row = await store.getByExecutionId('460');
+      expect(row).toMatchObject({ status: 'success', empty_result: null });
+      expect(row?.outcome_tag).not.toBe('empty_result');
+      expect(row?.data_read_at).not.toBeNull(); // not fetched again
     });
   });
 }

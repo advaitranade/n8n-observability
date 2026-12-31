@@ -185,6 +185,15 @@ export class Enricher {
         return result;
       }
       const full = await this.n8n.getExecution(executionId);
+      // n8n 3.x returns a run over EXECUTIONS_DATA_MAX_DISPLAY_SIZE without its data: nothing to read or check,
+      // and a missing result must not count as an empty one. It is not read again.
+      if (full.dataTooLargeToDisplay === true) {
+        this.log?.info({ executionId }, 'execution data is over n8n\'s EXECUTIONS_DATA_MAX_DISPLAY_SIZE: not read');
+        if (row && row.data_read_at === null) {
+          await this.store.saveExecutionData(executionId, null);
+        }
+        return result;
+      }
       const workflowId = full.workflowId !== undefined && full.workflowId !== null ? String(full.workflowId) : null;
       const wf = isObj(full.workflowData) ? full.workflowData : workflowId ? (await this.catalog.get(workflowId)).wf : null;
       const workflowName = isObj(wf) && typeof wf.name === 'string' ? wf.name : null;
