@@ -10,6 +10,28 @@ export type TokenCountSource = 'workflow' | 'derived' | 'trace' | 'none';
 
 export type { EmptyFinding } from './emptyResult.js';
 import type { EmptyFinding } from './emptyResult.js';
+import type { AgentReplayStatus, ReplayToolCall } from './agentReplay.js';
+import type { AgentToolData } from './tools.js';
+
+/** The saved tool calls of one agent run (masked, with hashes of the original argument values). */
+export interface StoredAgentRun extends AgentToolData {
+  execution_id: string;
+  workflow_id: string | null;
+  created_at: number;
+}
+
+/** How an agent replay went: each tool call the model made, and what it was answered with. */
+export interface AgentReplayDetails {
+  status: AgentReplayStatus;
+  model_calls: number;
+  /** Model calls this replay was allowed (its estimate). */
+  max_calls: number;
+  /** Tool calls in the original run. */
+  saved_calls: number;
+  tool_calls: ReplayToolCall[];
+  /** A hash of the tool results given, in order: equal for replays given identical responses. */
+  responses_hash: string;
+}
 
 /** A normalized telemetry event, ready to be upserted. */
 export interface TelemetryEvent {
@@ -247,13 +269,24 @@ export interface Replay {
   original_answer: string | null;
   /** Tools the original step could call; the replay called none. */
   original_tools: string[];
+  /**
+   * agent: replayed with the tools' saved responses; no_tool_data: the step could call tools but none were saved
+   * (a run from before tool calls were saved), so the model was called once with no tools; null: no tools.
+   */
+  tool_mode: 'agent' | 'no_tool_data' | null;
+  agent: AgentReplayDetails | null;
   /** Set when the replay is part of a comparison: which one, and which of its variants. */
   comparison_id: string | null;
   variant_index: number | null;
   created_at: number;
 }
 
-export type ReplayInput = Omit<Replay, 'id' | 'created_at' | 'comparison_id' | 'variant_index'> & { comparison_id?: string | null; variant_index?: number | null };
+export type ReplayInput = Omit<Replay, 'id' | 'created_at' | 'comparison_id' | 'variant_index' | 'tool_mode' | 'agent'> & {
+  comparison_id?: string | null;
+  variant_index?: number | null;
+  tool_mode?: Replay['tool_mode'];
+  agent?: AgentReplayDetails | null;
+};
 
 /** One AI step of a run, as picked for a comparison. */
 export interface ComparisonCase {
@@ -268,6 +301,8 @@ export interface ComparisonVariant {
   provider: string;
   model: string;
   system_prompt: string | null;
+  /** The original model of each step (agent comparisons include it by default). */
+  baseline?: boolean;
 }
 
 /** Saved AI steps replayed with 2 to 4 variants. Its replays hold the answers. */

@@ -162,6 +162,7 @@ describe('Compare', () => {
         { provider: 'openai', model: 'gpt-4o-mini', system_prompt: null },
         { provider: 'openai', model: 'gpt-5-nano', system_prompt: null },
       ],
+      baseline: true,
       confirm_calls: 2,
     });
 

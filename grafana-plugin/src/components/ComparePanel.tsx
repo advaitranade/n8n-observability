@@ -18,6 +18,7 @@ import {
 } from '@grafana/ui';
 import type { SidecarClient } from '../api';
 import { ScoreBox } from './ScoreBox';
+import { AgentCalls, AgentStatus } from './AgentTools';
 import { ComparisonCostBox } from './Cost';
 import { formatDuration, formatNumber } from '../format';
 import type {
@@ -66,6 +67,8 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
   const [variants, setVariants] = useState<ComparisonVariant[]>([newVariant(), newVariant()]);
   const [name, setName] = useState('');
   const [plan, setPlan] = useState<ComparisonPlan | null>(null);
+  // agent comparisons include the original model, replayed with the same saved tool responses
+  const [baseline, setBaseline] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<Comparison[]>([]);
@@ -158,7 +161,7 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
     setBusy(true);
     setError(null);
     try {
-      setPlan(await client.planComparison(cases, body));
+      setPlan(await client.planComparison(cases, body, baseline));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -175,7 +178,7 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
     setBusy(true);
     setError(null);
     try {
-      const started = await client.startComparison(name, cases, body, calls);
+      const started = await client.startComparison(name, cases, body, calls, baseline);
       setOpen({ ...started, replays: [] });
       void reload();
     } catch (e) {
@@ -208,6 +211,8 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
 
   const unavailable = plan?.cases.filter((c) => !c.available) ?? [];
   const masked = plan?.cases.filter((c) => c.source === 'masked_copy') ?? [];
+  const agents = plan?.cases.filter((c) => c.tool_mode === 'agent') ?? [];
+  const noToolData = plan?.cases.filter((c) => c.tool_mode === 'no_tool_data') ?? [];
 
   return (
     <div className={styles.wrap} data-testid="compare-panel">
@@ -217,8 +222,9 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
         </Alert>
       )}
       <div className={styles.muted}>
-        Each answer is sent again to every variant: one model call each, with no tools. Your workflows are not run, so
-        nothing is sent and nothing is changed.
+        Each answer is sent again to every variant. An agent&apos;s tool calls are answered with the responses saved
+        from its original run, the same for every variant; no tool is run. Your workflows are not run, so nothing is
+        sent and nothing is changed.
       </div>
 
       <h4 className={styles.h}>1. Answers ({cases.length} picked)</h4>
@@ -322,6 +328,13 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
             Add variant
           </Button>
         )}
+        <Checkbox
+          value={baseline}
+          onChange={() => setBaseline((b) => !b)}
+          label="Include the original model (agent answers)"
+          description="Replayed with the same saved tool responses; the other variants are also compared with it"
+          data-testid="compare-baseline"
+        />
         <Input
           className={styles.name}
           value={name}
@@ -348,21 +361,39 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
           onRemove={() => setPlan(null)}
           data-testid="compare-too-many"
         >
-          This comparison would make {plan.calls} model calls ({plan.cases.length} answers × {plan.variants.length}{' '}
-          variants); the limit is {plan.max_calls} (REPLAY_MAX_CALLS). Pick fewer answers or variants.
+          This comparison {plan.estimated ? 'may make up to' : 'would make'} {plan.calls} model calls (
+          {plan.cases.length} answers × {plan.variants.length} variants); the limit is {plan.max_calls}{' '}
+          (REPLAY_MAX_CALLS). Pick fewer answers or variants.
         </Alert>
       )}
       <ConfirmModal
         isOpen={Boolean(plan && plan.within_limit)}
-        title={`Make ${plan?.calls ?? 0} model calls?`}
+        title={`Make ${plan?.estimated ? 'up to ' : ''}${plan?.calls ?? 0} model calls?`}
         body={
           plan ? (
             <div data-testid="compare-confirm">
               <p>
                 {plan.cases.length} {plan.cases.length === 1 ? 'answer' : 'answers'} × {plan.variants.length} variants ={' '}
-                <strong>{plan.calls} model calls</strong> (limit {plan.max_calls}). Your provider bills each call. Your
-                workflows are not run.
+                <strong>
+                  {plan.estimated ? 'up to ' : ''}
+                  {plan.calls} model calls
+                </strong>{' '}
+                (limit {plan.max_calls}). Your provider bills each call. Your workflows and tools are not run.
               </p>
+              {agents.length > 0 && (
+                <p data-testid="compare-confirm-agents">
+                  {agents.length} {agents.length === 1 ? 'answer is an agent' : 'answers are agents'}: each replay may
+                  make its original tool calls + 2 model calls ({agents.map((c) => c.calls_per_variant).join(', ')}),
+                  answered from the saved tool responses. It stops as soon as the model answers.
+                  {plan.baseline ? ' The original model is included as a variant.' : ''}
+                </p>
+              )}
+              {noToolData.length > 0 && (
+                <p>
+                  {noToolData.length} answers could use tools, but none of their tool calls were saved (older runs):
+                  they are replayed with no tools and labelled <em>no tool data</em>.
+                </p>
+              )}
               {unavailable.length > 0 && (
                 <p>
                   {unavailable.length} picked answers have no prompt to replay any more (n8n deleted them and no review
@@ -378,7 +409,7 @@ export const ComparePanel: React.FC<Props> = ({ client, picked, onPickedChange }
             </div>
           ) : null
         }
-        confirmText={`Run ${plan?.calls ?? 0} calls`}
+        confirmText={`Run ${plan?.estimated ? 'up to ' : ''}${plan?.calls ?? 0} calls`}
         confirmVariant="primary"
         onConfirm={run}
         onDismiss={() => setPlan(null)}
@@ -486,7 +517,7 @@ export const CompareGrid: React.FC<{ comparison: Comparison; styles: ReturnType<
               <th className={styles.th}>Original</th>
               {c.variants.map((v) => (
                 <th key={v.label} className={styles.th}>
-                  {v.label}: {v.model}{' '}
+                  {v.baseline ? "Original model (each answer's own)" : `${v.label}: ${v.model}`}{' '}
                   <span className={styles.muted}>
                     ({v.provider}
                     {v.system_prompt ? ', own system prompt' : ''})
@@ -523,7 +554,16 @@ export const CompareGrid: React.FC<{ comparison: Comparison; styles: ReturnType<
                         ) : (
                           <pre className={styles.answer}>{r.answer}</pre>
                         )}
+                        {r && <AgentStatus replay={r} />}
                         {r && <div className={styles.muted}>{callMeta(r)}</div>}
+                        {r?.agent && r.agent.tool_calls.length > 0 && (
+                          <details>
+                            <summary className={styles.muted}>
+                              Tool calls ({r.agent.tool_calls.length}, {r.agent.model_calls} model calls)
+                            </summary>
+                            <AgentCalls agent={r.agent} />
+                          </details>
+                        )}
                       </td>
                     );
                   })}
@@ -547,9 +587,16 @@ export const CompareGrid: React.FC<{ comparison: Comparison; styles: ReturnType<
           </tbody>
         </table>
       </div>
-      {replays.some((r) => r.original_tools.length > 0) && (
+      {replays.some((r) => r.tool_mode === 'no_tool_data') && (
         <div className={styles.muted}>
-          Some original answers could use tools; replays call the model with no tools, which alone can change an answer.
+          Some original answers could use tools but had no saved tool calls: those were replayed with no tools, which
+          alone can change an answer, and are not agent tests.
+        </div>
+      )}
+      {replays.some((r) => r.agent?.status === 'diverged') && (
+        <div className={styles.muted}>
+          A diverged answer made a tool call the original run did not make, so it had no saved response. It is shown
+          here but left out of the score.
         </div>
       )}
       <div className={styles.muted}>Saved prompts and answers are masked.</div>

@@ -207,6 +207,74 @@ export interface ReplayStatus {
   reason: string | null;
   providers: string[];
   max_output_tokens: number;
+  max_calls?: number;
+  max_tool_steps?: number;
+}
+
+export type ToolKind = 'read' | 'write';
+
+/** An agent tool as the original run had it; a replay never runs it. */
+export interface ReplayTool {
+  name: string;
+  node_name: string;
+  node_type: string | null;
+  description: string;
+  /** n8n: from the node's settings. rebuilt: from the arguments seen in runs. */
+  schema_source: 'n8n' | 'rebuilt';
+  /** The automatic label. */
+  kind: ToolKind;
+  kind_reason: string;
+  /** The label used: yours when you set one. */
+  effective_kind: ToolKind;
+  kind_source: 'auto' | 'yours';
+}
+
+/** The tool calls saved from the original run (masked), that a replay answers tool calls with. */
+export interface ReplayToolData {
+  agent_node: string;
+  agent_run: number;
+  tools: ReplayTool[];
+  calls: Array<{
+    seq: number;
+    tool_name: string;
+    arguments: unknown;
+    response: unknown;
+    error: string | null;
+    approval: 'approved' | 'rejected' | null;
+    truncated: boolean;
+  }>;
+  final_answer_tool: boolean;
+  /** Model calls a replay may make: saved tool calls + 2, at most REPLAY_MAX_TOOL_STEPS. */
+  estimated_calls: number;
+}
+
+/** One tool call a model made in a replay, and what it was answered with. No tool ever ran. */
+export interface ReplayToolCall {
+  step: number;
+  tool_name: string;
+  arguments: unknown;
+  status: 'matched' | 'draft_differs' | 'no_saved_response' | 'final_answer';
+  kind: ToolKind | null;
+  original_seq: number | null;
+  original_arguments: unknown;
+  reason: string | null;
+  /** A write tool: shown as "would have called". */
+  would_have_called: boolean;
+  /** The saved response was a person's approval of the original draft, not this one. */
+  assumed: boolean;
+  /** Arguments accepted on their mask alone, e.g. a recipient not verified. */
+  not_verified: string[];
+  /** A write tool's text that differs: this replay's and the original, side by side. */
+  drafts: Array<{ path: string; replay: string; original: string }>;
+}
+
+export interface AgentReplayDetails {
+  status: 'answered' | 'diverged' | 'limit' | 'error';
+  model_calls: number;
+  max_calls: number;
+  saved_calls: number;
+  tool_calls: ReplayToolCall[];
+  responses_hash: string;
 }
 
 /** The prompt of one AI step, ready to replay (GET /api/executions/:id/replay-source). */
@@ -223,9 +291,11 @@ export interface ReplaySource {
   system_prompt: string;
   user_prompt: string;
   original_answer: string | null;
-  /** Tools the original step could call; a replay calls none. */
+  /** Tools the original step could call; a replay runs none. */
   original_tools: string[];
   notes: string[];
+  /** The original run's saved tool calls, when there are any: the replay answers tool calls with them. */
+  tool_data?: ReplayToolData | null;
 }
 
 /** One replay: the step's prompt sent again to a model, with no tools. Saved prompts and answers are masked. */
@@ -251,6 +321,9 @@ export interface Replay {
   original_model: string | null;
   original_answer: string | null;
   original_tools: string[];
+  /** agent: replayed with the saved tool responses. no_tool_data: the step could use tools but none were saved. */
+  tool_mode?: 'agent' | 'no_tool_data' | null;
+  agent?: AgentReplayDetails | null;
   comparison_id?: string | null;
   variant_index?: number | null;
   created_at: number;
@@ -271,6 +344,8 @@ export interface ComparisonVariant {
   provider: string;
   model: string;
   system_prompt: string | null;
+  /** The original model of each answer (agent comparisons include it by default). */
+  baseline?: boolean;
 }
 
 /** What a comparison would do (POST /api/comparisons/plan): nothing is called to make it. */
@@ -286,9 +361,16 @@ export interface ComparisonPlan {
       source: 'n8n' | 'masked_copy' | null;
       workflow_name: string | null;
       model: string | null;
+      tool_mode?: 'agent' | 'no_tool_data' | null;
+      saved_tool_calls?: number | null;
+      calls_per_variant?: number;
     }
   >;
-  variants: Array<Required<ComparisonVariant>>;
+  variants: Array<ComparisonVariant & { label: string }>;
+  /** The original model is a variant. */
+  baseline?: boolean;
+  /** calls is an upper bound: an agent replay stops when the model answers. */
+  estimated?: boolean;
 }
 
 /** How the sidecar reads n8n (GET /api/polling): warnings when runs may be deleted from n8n before they are read. */
@@ -425,9 +507,16 @@ export interface ComparisonScore {
     provider: string;
     model: string;
     own_system_prompt: boolean;
+    baseline?: boolean;
     exact: Tally;
     blind: Tally;
     judge: Tally & { unclear: number; errors: number };
+    vs_original?: Tally;
+    vs_baseline?: Tally | null;
+    /** Agent replays left out of the score: a tool call with no saved response. */
+    diverged?: number;
+    no_tool_data?: number;
+    agent?: number;
   }>;
   original: { blind: Tally };
   best: { exact: string | null; blind: string | null; judge: string | null };
@@ -448,7 +537,14 @@ export interface BlindItems {
     case: ComparisonCase;
     workflow_name: string | null;
     prompt: string | null;
-    answers: Array<{ token: string; label: string; text: string; rating: 'good' | 'bad' | null }>;
+    answers: Array<{
+      token: string;
+      label: string;
+      text: string;
+      /** What the answer would have sent or changed (write tools); never sent. */
+      would_send?: Array<{ tool_name: string; arguments: unknown; assumed: boolean }>;
+      rating: 'good' | 'bad' | null;
+    }>;
   }>;
   to_rate: number;
   rated: number;
@@ -468,7 +564,7 @@ export interface Comparison {
   name: string | null;
   status: 'running' | 'done' | 'interrupted';
   cases: ComparisonCase[];
-  variants: Array<Required<ComparisonVariant>>;
+  variants: Array<ComparisonVariant & { label: string }>;
   calls_planned: number;
   calls_done: number;
   created_at: number;

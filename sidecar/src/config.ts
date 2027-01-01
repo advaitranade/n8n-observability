@@ -76,8 +76,12 @@ export interface Config {
   replayTimeoutMs: number;
   /** Longest answer a replay asks the model for, in tokens (REPLAY_MAX_OUTPUT_TOKENS, default 2048). */
   replayMaxOutputTokens: number;
-  /** Most model calls one comparison may make (REPLAY_MAX_CALLS, default 20). */
+  /** Most model calls one comparison may make, every call of an agent replay counted (REPLAY_MAX_CALLS, default 60). */
   replayMaxCalls: number;
+  /** Most model calls one agent replay may make (REPLAY_MAX_TOOL_STEPS, default 10). */
+  replayMaxToolSteps: number;
+  /** Largest tool call argument or response saved for replays, in bytes (TOOL_CALL_MAX_BYTES, default 16384). */
+  toolCallMaxBytes: number;
   /** JSON file of model prices per million input and output tokens (PRICES_FILE). Unset: no prices. */
   pricesFile?: string;
   /** Download model prices from LiteLLM's list on startup and every 24 hours (PRICES_AUTO_UPDATE, default true). */
@@ -160,7 +164,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     replayWebhookToken: env.REPLAY_WEBHOOK_TOKEN || undefined,
     replayTimeoutMs: Math.max(1, int(env.REPLAY_TIMEOUT_SECONDS, 120)) * 1000,
     replayMaxOutputTokens: Math.max(1, int(env.REPLAY_MAX_OUTPUT_TOKENS, 2048)),
-    replayMaxCalls: Math.max(1, int(env.REPLAY_MAX_CALLS, 20)),
+    replayMaxCalls: Math.max(1, int(env.REPLAY_MAX_CALLS, 60)),
+    replayMaxToolSteps: Math.min(Math.max(2, int(env.REPLAY_MAX_TOOL_STEPS, 10)), 50),
+    toolCallMaxBytes: Math.max(256, int(env.TOOL_CALL_MAX_BYTES, 16384)),
     pricesFile: env.PRICES_FILE?.trim() || undefined,
     pricesAutoUpdate: !/^(0|false|no|off)$/i.test(env.PRICES_AUTO_UPDATE?.trim() ?? ''),
     pricesUrl: httpUrl(env.PRICES_URL, 'PRICES_URL') ?? DEFAULT_PRICES_URL,

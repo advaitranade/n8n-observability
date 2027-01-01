@@ -1,8 +1,11 @@
 /**
  * Replay: one AI step's prompt sent again to a model, through the Telescope Replay workflow in n8n. That
- * workflow is a webhook and a single model call with no tools, so a replay never runs the original workflow,
- * never sends anything anywhere and never calls a tool. API keys stay in n8n's credentials.
+ * workflow is a webhook and one model call. An agent's tool definitions are passed to the model, but no tool is
+ * ever run: the sidecar answers each tool call from the responses saved from the original run (agentReplay.ts).
+ * A replay never runs the original workflow and never sends anything. API keys stay in n8n's credentials.
  */
+import type { AgentCallRequest, ModelToolCall } from './agentReplay.js';
+import type { SavedToolCall, ToolDefinition, ToolKind } from './tools.js';
 import type { Inspection, InspectedNode } from './inspector.js';
 import type { Review } from './types.js';
 
@@ -36,6 +39,21 @@ export interface ReplaySource {
   /** Tools the original AI step could call (names, or "tools" when only the answer shows a tool call). */
   original_tools: string[];
   notes: string[];
+  /** When the step started (ms; null for a masked copy): finds the agent run it belongs to. */
+  start_time: number | null;
+  /** The tool calls saved from the original run, when there are any (set by the app). */
+  tool_data?: ReplayToolData | null;
+}
+
+/** What a replay will answer tool calls with: the original run's saved calls (masked; never the hashes). */
+export interface ReplayToolData {
+  agent_node: string;
+  agent_run: number;
+  tools: Array<Omit<ToolDefinition, 'input_schema'> & { input_schema: Record<string, unknown>; effective_kind: ToolKind; kind_source: 'auto' | 'yours' }>;
+  calls: Array<Pick<SavedToolCall, 'seq' | 'tool_name' | 'arguments' | 'response' | 'error' | 'approval' | 'truncated'>>;
+  final_answer_tool: boolean;
+  /** Model calls a replay of this step may make: its saved tool calls + 2, at most REPLAY_MAX_TOOL_STEPS. */
+  estimated_calls: number;
 }
 
 export interface ReplayCall {
@@ -48,6 +66,10 @@ export interface ReplayCall {
 
 export interface ReplayAnswer {
   answer: string | null;
+  /** Tool calls the model asked for (version 2 of the template; never run by it). */
+  tool_calls: ModelToolCall[];
+  /** The template's version: 2 passes tools through; null for the first version. */
+  template_version: number | null;
   /** The model the provider says answered, when it says. */
   model: string | null;
   input_tokens: number | null;
@@ -301,6 +323,7 @@ export function sourceFromInspection(inspection: Inspection, workflow: Obj | nul
     original_answer: node.llm.response,
     original_tools: tools,
     notes,
+    start_time: node.start_time,
   };
 }
 
@@ -320,19 +343,20 @@ export function sourceFromReview(review: Review): ReplaySource {
     user_prompt,
     original_answer: review.answer,
     original_tools: [],
-    notes: [MASKED_COPY_NOTE, 'Whether the original answer used tools is not known from the saved copy; this replay called the model with no tools.'],
+    notes: [MASKED_COPY_NOTE],
+    start_time: null,
   };
 }
 
 /** Calls the Telescope Replay webhook once. Network errors and error answers come back in `error`, never thrown. */
 export async function callReplayWebhook(
   opts: { url: string; token: string; timeoutMs: number; fetchImpl?: typeof fetch },
-  call: ReplayCall
+  call: ReplayCall | AgentCallRequest
 ): Promise<ReplayAnswer> {
   const doFetch = opts.fetchImpl ?? fetch;
   const started = Date.now();
   const done = (a: Omit<ReplayAnswer, 'duration_ms'>): ReplayAnswer => ({ ...a, duration_ms: Date.now() - started });
-  const failed = (error: string) => done({ answer: null, model: null, input_tokens: null, output_tokens: null, error });
+  const failed = (error: string) => done({ answer: null, tool_calls: [], template_version: null, model: null, input_tokens: null, output_tokens: null, error });
   let res: Response;
   try {
     res = await doFetch(opts.url, {
@@ -362,11 +386,28 @@ export async function callReplayWebhook(
   if (!isObj(b)) {
     return failed('The Replay webhook did not answer with JSON: is it the Telescope Replay template?');
   }
+  const toolCalls: ModelToolCall[] = arr(o.tool_calls)
+    .filter(isObj)
+    .map((c, i) => {
+      let args: unknown = c.arguments ?? {};
+      if (typeof args === 'string') {
+        try {
+          args = args.trim() ? JSON.parse(args) : {};
+        } catch {
+          // not JSON: compared as given, so it matches nothing saved
+        }
+      }
+      return { id: str(c.id) ?? `call_${i + 1}`, name: str(c.name) ?? '', arguments: args };
+    })
+    .filter((c) => c.name);
+  const answered = typeof o.answer === 'string' || toolCalls.length > 0;
   return done({
     answer: typeof o.answer === 'string' ? o.answer : null,
+    tool_calls: toolCalls,
+    template_version: num(o.template_version),
     model: str(o.model),
     input_tokens: num(o.input_tokens),
     output_tokens: num(o.output_tokens),
-    error: error ?? (typeof o.answer === 'string' ? null : 'The Replay webhook answered without an answer'),
+    error: error ?? (answered ? null : 'The Replay webhook answered without an answer'),
   });
 }

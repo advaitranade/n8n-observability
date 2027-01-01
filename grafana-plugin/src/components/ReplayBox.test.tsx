@@ -133,7 +133,7 @@ describe('Replay in the drawer', () => {
     expect(result).toHaveTextContent('Four');
     expect(result).toHaveTextContent('18 in · 2 out');
     expect(result).toHaveTextContent('edited prompt');
-    expect(within(result).getByText(/this replay did not/)).toHaveTextContent('Send email');
+    expect(within(result).getByText(/none of its tool calls were saved/)).toHaveTextContent('Send email');
     const posts = sent.filter((c) => c.method === 'POST');
     expect(posts).toHaveLength(1);
     expect(posts[0]!.url).toBe('http://sidecar.test/api/replay');

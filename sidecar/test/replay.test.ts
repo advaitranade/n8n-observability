@@ -19,7 +19,7 @@ const drivers: Array<{ name: string; make: () => Driver; enabled: boolean }> = [
   { name: 'sqlite', make: () => sqliteDriver(':memory:'), enabled: true },
   { name: 'postgres', make: () => postgresDriver(PG_URL!), enabled: Boolean(PG_URL) },
 ];
-const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays'];
+const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays', 'agent_tool_runs', 'tool_kinds'];
 
 type Obj = Record<string, any>;
 const json = (p: string): Obj => JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8'));
@@ -67,7 +67,7 @@ describe('the Telescope Replay template', () => {
     expect(isHelperKind(classifyWorkflow(template))).toBe(true);
   });
 
-  it('sends the prompt without tools and answers with the text, tokens and model', () => {
+  it('sends a plain prompt without tools and answers with the text, tokens and model', () => {
     // n8n's ={{ }} expressions and Code nodes, evaluated with a request
     const expr = (s: string, $json: Obj) => new Function('$json', `return (${s.replace(/^=\{\{|\}\}$/g, '')});`)($json);
     const code = (name: string, input: Obj, ref: Obj = {}) =>
@@ -79,9 +79,10 @@ describe('the Telescope Replay template', () => {
     expect(expr(byName('Provider').parameters.output, { ...req, provider: 'anthropic' })).toBe(1);
     expect(code('Check the request', { body: { provider: 'other', model: 'x', user_prompt: 'Hi' } }).error).toMatch(/provider/);
 
-    const openaiBody = JSON.parse(expr(byName('OpenAI: one call, no tools').parameters.jsonBody, req));
+    const openaiBody = JSON.parse(expr(byName('OpenAI: one model call (runs no tool)').parameters.jsonBody, req));
     expect(openaiBody).toEqual({ model: 'gpt-4o-mini', messages: [{ role: 'system', content: 'Be terse' }, { role: 'user', content: 'Hi' }], max_completion_tokens: 100 });
-    const anthropicBody = JSON.parse(expr(byName('Anthropic: one call, no tools').parameters.jsonBody, { ...req, model: 'claude-x' }));
+    const anthropicReq = code('Check the request', { body: { provider: 'anthropic', model: 'claude-x', system_prompt: 'Be terse', user_prompt: 'Hi', max_output_tokens: 100 } });
+    const anthropicBody = JSON.parse(expr(byName('Anthropic: one model call (runs no tool)').parameters.jsonBody, anthropicReq));
     expect(anthropicBody).toEqual({ model: 'claude-x', max_tokens: 100, system: 'Be terse', messages: [{ role: 'user', content: 'Hi' }] });
     for (const body of [openaiBody, anthropicBody]) {
       expect(body).not.toHaveProperty('tools');
@@ -90,6 +91,7 @@ describe('the Telescope Replay template', () => {
 
     expect(code('OpenAI answer', { model: 'gpt-4o-mini-2024', choices: [{ message: { content: '4' } }], usage: { prompt_tokens: 12, completion_tokens: 1 } }, req)).toEqual({
       answer: '4',
+      tool_calls: [],
       model: 'gpt-4o-mini-2024',
       input_tokens: 12,
       output_tokens: 1,
@@ -244,7 +246,9 @@ for (const d of drivers) {
         source: 'n8n',
       });
       expect(body.duration_ms).toBeGreaterThanOrEqual(0);
-      expect(body.notes.join(' ')).toMatch(/this replay called the model with no tools/);
+      // a run from before tool calls were saved: labelled, and replayed once with no tools
+      expect(body.notes.join(' ')).toMatch(/No tool data: the original step could use tools \(Send email\).*not an agent test/);
+      expect(body).toMatchObject({ tool_mode: 'no_tool_data', agent: null });
 
       // exactly one call, to the Replay webhook, with its token, and no tools in it
       expect(replayFetch).toHaveBeenCalledTimes(1);

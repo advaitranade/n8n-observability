@@ -5,6 +5,7 @@ import { Alert, Button, Field, Input, RadioButtonGroup, Spinner, TextArea, useSt
 import type { SidecarClient } from '../api';
 import { formatDuration, formatNumber } from '../format';
 import type { Replay, ReplaySource, ReplayStatus } from '../types';
+import { AgentCalls, AgentStatus, ToolDataSummary } from './AgentTools';
 
 interface Props {
   executionId: string;
@@ -26,8 +27,9 @@ const tokens = (r: Pick<Replay, 'input_tokens' | 'output_tokens'>) =>
     : `${formatNumber(r.input_tokens ?? 0)} in · ${formatNumber(r.output_tokens ?? 0)} out`;
 
 /**
- * Sends one AI step's prompt to a model again, through the Telescope Replay workflow: one model call with no
- * tools. It never runs the original workflow, so nothing is sent and nothing is changed anywhere.
+ * Sends one AI step's prompt to a model again, through the Telescope Replay workflow. It never runs the original
+ * workflow or a tool, so nothing is sent and nothing is changed anywhere: an agent's tool calls are answered with
+ * the responses saved from the original run.
  */
 export const ReplayBox: React.FC<Props> = ({
   executionId,
@@ -134,7 +136,9 @@ export const ReplayBox: React.FC<Props> = ({
       <div className={styles.row}>
         <span className={styles.label}>Replay</span>
         <span className={styles.muted}>
-          One model call with no tools. Your workflow is not run: nothing is sent and nothing is changed.
+          {source?.tool_data
+            ? 'Tool calls are answered from the original run. No tool and not your workflow is run: nothing is sent and nothing is changed.'
+            : 'One model call with no tools. Your workflow is not run: nothing is sent and nothing is changed.'}
         </span>
         <Button
           size="sm"
@@ -161,6 +165,9 @@ export const ReplayBox: React.FC<Props> = ({
               {n}
             </Alert>
           ))}
+          {source.tool_data && (
+            <ToolDataSummary data={source.tool_data} workflowId={source.workflow_id} client={client} />
+          )}
           <div className={styles.grid}>
             <Field label="Provider" className={styles.field}>
               <RadioButtonGroup
@@ -206,7 +213,11 @@ export const ReplayBox: React.FC<Props> = ({
               onClick={run}
               data-testid="replay-run"
             >
-              {busy ? 'Waiting for the model…' : 'Replay (1 model call)'}
+              {busy
+                ? 'Waiting for the model…'
+                : source.tool_data
+                  ? `Replay (up to ${source.tool_data.estimated_calls} model calls)`
+                  : 'Replay (1 model call)'}
             </Button>
             {!provider && <span className={styles.muted}>Pick the provider of this model.</span>}
           </div>
@@ -238,6 +249,7 @@ const ReplayResult: React.FC<{ replay: Replay; styles: ReturnType<typeof getStyl
   <div className={styles.result} data-testid={testId}>
     <div className={styles.row}>
       <strong>{r.answer_model ?? r.model}</strong>
+      <AgentStatus replay={r} />
       <span className={styles.muted}>
         {tokens(r)} · {r.duration_ms === null ? '?' : formatDuration(r.duration_ms)}
         {r.edited ? ' · edited prompt' : ''}
@@ -251,10 +263,15 @@ const ReplayResult: React.FC<{ replay: Replay; styles: ReturnType<typeof getStyl
     ) : (
       <pre className={styles.answer}>{r.answer}</pre>
     )}
-    {r.original_tools.length > 0 && (
-      <div className={styles.muted}>
-        The original could use tools ({r.original_tools.join(', ')}); this replay did not.
-      </div>
+    {r.agent ? (
+      <AgentCalls agent={r.agent} />
+    ) : (
+      r.original_tools.length > 0 && (
+        <div className={styles.muted}>
+          The original could use tools ({r.original_tools.join(', ')}); none of its tool calls were saved, so this
+          replay had no tools and is not an agent test.
+        </div>
+      )
     )}
   </div>
 );

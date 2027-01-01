@@ -109,6 +109,8 @@ services:
       REPLAY_TIMEOUT_SECONDS: ${REPLAY_TIMEOUT_SECONDS:-}
       REPLAY_MAX_OUTPUT_TOKENS: ${REPLAY_MAX_OUTPUT_TOKENS:-}
       REPLAY_MAX_CALLS: ${REPLAY_MAX_CALLS:-}
+      REPLAY_MAX_TOOL_STEPS: ${REPLAY_MAX_TOOL_STEPS:-}
+      TOOL_CALL_MAX_BYTES: ${TOOL_CALL_MAX_BYTES:-}
       # your model prices (copy prices/prices.example.json to prices/prices.json); they win over the automatic ones
       PRICES_FILE: ${PRICES_FILE:-/prices/prices.json}
       # automatic prices from LiteLLM's list, saved in /data/prices.auto.json (default on)

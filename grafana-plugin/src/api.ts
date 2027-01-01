@@ -18,6 +18,7 @@ import type {
   ReplayRequest,
   ReplaySource,
   ReplayStatus,
+  ToolKind,
   Review,
   ReviewInput,
   Stats,
@@ -180,7 +181,10 @@ export class SidecarClient {
     );
   }
 
-  /** Sends the prompt to the model once, through the Telescope Replay webhook (one model call, no tools). */
+  /**
+   * Sends the prompt to the model through the Telescope Replay webhook: one call, or for an agent with saved tool
+   * calls several, each tool call answered from the saved responses (no tool is run).
+   */
   replay(req: ReplayRequest): Promise<Replay> {
     return this.request('POST', '/api/replay', req);
   }
@@ -200,8 +204,8 @@ export class SidecarClient {
   }
 
   /** How many model calls a comparison would make, and which answers can be replayed. Calls nothing. */
-  planComparison(cases: ComparisonCase[], variants: ComparisonVariant[]): Promise<ComparisonPlan> {
-    return this.request('POST', '/api/comparisons/plan', { cases, variants });
+  planComparison(cases: ComparisonCase[], variants: ComparisonVariant[], baseline = true): Promise<ComparisonPlan> {
+    return this.request('POST', '/api/comparisons/plan', { cases, variants, baseline });
   }
 
   /** Starts a comparison; confirmCalls must be the number of calls the user agreed to. */
@@ -209,14 +213,29 @@ export class SidecarClient {
     name: string,
     cases: ComparisonCase[],
     variants: ComparisonVariant[],
-    confirmCalls: number
+    confirmCalls: number,
+    baseline = true
   ): Promise<Comparison> {
     return this.request('POST', '/api/comparisons', {
       ...(name.trim() ? { name: name.trim() } : {}),
       cases,
       variants,
+      baseline,
       confirm_calls: confirmCalls,
     });
+  }
+
+  /** Labels a workflow's tool read or write for replays; null goes back to the automatic label. */
+  setToolKind(
+    workflowId: string,
+    toolName: string,
+    kind: ToolKind | null
+  ): Promise<{ name: string; kind: ToolKind | null; kind_source: 'auto' | 'yours' }> {
+    return this.request(
+      'PUT',
+      `/api/workflows/${encodeURIComponent(workflowId)}/tools/${encodeURIComponent(toolName)}/kind`,
+      { kind }
+    );
   }
 
   async comparisons(signal?: AbortSignal): Promise<Comparison[]> {

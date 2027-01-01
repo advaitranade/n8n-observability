@@ -5,6 +5,7 @@ import { modelTokensOf } from './cost.js';
 import { hasTokenUsage, inspectExecution, tokenCountEstimated } from './inspector.js';
 import { UpstreamError, type N8nClient } from './n8n.js';
 import { errorEventFromExecution, normalizeN8nExecution } from './normalize.js';
+import { extractToolCalls, type HashKey } from './tools.js';
 import type { ExecutionRow } from './types.js';
 import { extractWebhookPayload } from './webhook.js';
 import { waitTimeOf } from './waiting.js';
@@ -34,6 +35,10 @@ export interface EnricherOptions {
   maxItemsPerNode?: number;
   /** Shared workflow cache; one is created when not given. */
   catalog?: WorkflowCatalog;
+  /** Save agents' tool calls for replays, masked and cut at this many bytes (none saved without a hash key). */
+  toolCallMaxBytes?: number;
+  /** The key for hashes of tool call arguments (loaded from the database). */
+  hashKey?: () => Promise<HashKey>;
 }
 
 /** What one full read of an execution did. */
@@ -193,6 +198,7 @@ export class Enricher {
         if (row && row.data_read_at === null) {
           await this.store.saveExecutionData(executionId, null);
           await this.store.markModelTokensRead(executionId);
+          await this.store.markToolCallsRead(executionId);
         }
         return result;
       }
@@ -221,6 +227,9 @@ export class Enricher {
       }
       if (row && row.data_read_at === null) {
         await this.saveModelTokens(executionId, full, wf);
+        await this.saveToolCalls(executionId, full, wf).catch((err: unknown) =>
+          this.log?.warn({ executionId, err: err instanceof Error ? err.message : String(err) }, 'saving tool calls skipped')
+        );
         result.waitMs = waitTimeOf(full, wf);
         await this.store.saveExecutionData(executionId, result.waitMs);
       }
@@ -320,6 +329,56 @@ export class Enricher {
     const saved = await this.store.saveDerivedTokens(executionId, s.total_tokens, s.tokens_estimated);
     // null: the workflow's own count arrived meanwhile and was kept
     return saved ? { tokensEstimated: s.tokens_estimated, tokenCount: 'derived' } : { tokensEstimated: null, tokenCount: 'workflow' };
+  }
+
+  /** Saves the tool calls of the run's agents, for replays (masked, hashed, cut at the size limit). Returns how many. */
+  private async saveToolCalls(executionId: string, full: Obj, wf: Obj | null): Promise<number> {
+    if (!this.opts.hashKey) {
+      return 0;
+    }
+    const runs = extractToolCalls(full, wf, { maskFields: this.opts.maskFields ?? [], maxBytes: this.opts.toolCallMaxBytes ?? 16384, key: await this.opts.hashKey() });
+    const workflowId = full.workflowId !== undefined && full.workflowId !== null ? String(full.workflowId) : null;
+    await this.store.saveAgentToolRuns(executionId, workflowId, runs);
+    return runs.reduce((n, r) => n + r.calls.length, 0);
+  }
+
+  /**
+   * Saves the tool calls of stored runs read before tool calls were saved, that n8n still has, once each.
+   * Sequential, newest first; stops on close().
+   */
+  async backfillToolCalls(limit = 5000): Promise<{ checked: number; with_calls: number; missing: number; failed: number }> {
+    const out = { checked: 0, with_calls: 0, missing: 0, failed: 0 };
+    if (!this.n8n.configured || !this.opts.hashKey) {
+      return out;
+    }
+    for (const row of await this.store.needingToolCalls(limit)) {
+      if (this.closed) {
+        break;
+      }
+      const id = row.execution_id!;
+      try {
+        const full = await this.n8n.getExecution(id);
+        if (full.dataTooLargeToDisplay === true) {
+          await this.store.markToolCallsRead(id);
+          continue;
+        }
+        const workflowId = full.workflowId !== undefined && full.workflowId !== null ? String(full.workflowId) : null;
+        const wf = isObj(full.workflowData) ? full.workflowData : workflowId ? (await this.catalog.get(workflowId)).wf : null;
+        if ((await this.saveToolCalls(id, full, wf)) > 0) {
+          out.with_calls++;
+        }
+        out.checked++;
+      } catch (err) {
+        if (err instanceof UpstreamError && err.statusCode === 404) {
+          await this.store.markToolCallsRead(id);
+          out.missing++;
+        } else {
+          out.failed++;
+          this.log?.warn({ executionId: id, err: err instanceof Error ? err.message : String(err) }, 'tool call backfill skipped');
+        }
+      }
+    }
+    return out;
   }
 
   /** Saves the run's input and output tokens per model, for cost. */

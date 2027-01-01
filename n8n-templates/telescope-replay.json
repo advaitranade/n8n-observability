@@ -21,7 +21,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Telescope Replay: one model call with the prompt the sidecar sends, and no tools.\nconst b = $input.first().json.body || {};\nconst provider = String(b.provider || '').toLowerCase();\nconst model = typeof b.model === 'string' ? b.model.trim() : '';\nconst user_prompt = typeof b.user_prompt === 'string' ? b.user_prompt : '';\nconst system_prompt = typeof b.system_prompt === 'string' ? b.system_prompt : '';\nlet error = null;\nif (!['openai', 'anthropic'].includes(provider)) error = 'provider must be openai or anthropic';\nelse if (!model) error = 'model is required';\nelse if (!user_prompt.trim()) error = 'user_prompt is required';\nconst max_output_tokens = Math.min(Math.max(parseInt(b.max_output_tokens, 10) || 2048, 1), 32000);\nreturn [{ json: { provider, model, system_prompt, user_prompt, max_output_tokens, error } }];"
+        "jsCode": "// Telescope Replay (template version 2): ONE model call with what the sidecar sends. Tool definitions are\n// passed to the model so it can ask for a tool, but this workflow never runs a tool: it has no tool nodes, and\n// the sidecar answers each tool call from the responses saved from the original run. Only plain function tools\n// are passed; provider-side tools (web search, code execution, ...) would run at the provider and are refused.\nconst b = $input.first().json.body || {};\nconst provider = String(b.provider || '').toLowerCase();\nconst model = typeof b.model === 'string' ? b.model.trim() : '';\nconst user_prompt = typeof b.user_prompt === 'string' ? b.user_prompt : '';\nconst system_prompt = typeof b.system_prompt === 'string' ? b.system_prompt : '';\nconst max_output_tokens = Math.min(Math.max(parseInt(b.max_output_tokens, 10) || 2048, 1), 32000);\nconst isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);\nlet error = null;\nlet messages = Array.isArray(b.messages) ? b.messages.filter(isObj) : null;\nlet tools = Array.isArray(b.tools) ? b.tools.filter(isObj) : [];\nif (!['openai', 'anthropic'].includes(provider)) error = 'provider must be openai or anthropic';\nelse if (!model) error = 'model is required';\nelse if (!messages && !user_prompt.trim()) error = 'user_prompt or messages is required';\nelse if (messages && !messages.length) error = 'messages is empty';\nconst roles = provider === 'openai' ? ['system', 'user', 'assistant', 'tool'] : ['user', 'assistant'];\nif (!error && messages && messages.some((m) => !roles.includes(m.role))) error = 'a message has a role this provider does not take';\nif (!error) {\n  if (provider === 'openai') {\n    if (tools.some((t) => t.type !== 'function' || !isObj(t.function) || typeof t.function.name !== 'string')) error = 'only function tools are passed';\n    if (!error) tools = tools.map((t) => ({ type: 'function', function: { name: t.function.name, description: String(t.function.description || ''), parameters: isObj(t.function.parameters) ? t.function.parameters : { type: 'object' } } }));\n  } else {\n    if (tools.some((t) => t.type !== undefined || typeof t.name !== 'string')) error = 'only custom tools are passed (no provider-side tools)';\n    if (!error) tools = tools.map((t) => ({ name: t.name, description: String(t.description || ''), input_schema: isObj(t.input_schema) ? t.input_schema : { type: 'object' } }));\n  }\n}\nmessages = messages || (provider === 'openai'\n  ? [...(system_prompt ? [{ role: 'system', content: system_prompt }] : []), { role: 'user', content: user_prompt }]\n  : [{ role: 'user', content: user_prompt }]);\nconst request_body = provider === 'openai'\n  ? { model, messages, max_completion_tokens: max_output_tokens, ...(tools.length ? { tools } : {}) }\n  : { model, max_tokens: max_output_tokens, ...(system_prompt ? { system: system_prompt } : {}), messages, ...(tools.length ? { tools } : {}) };\nreturn [{ json: { provider, model, max_output_tokens, request_body, error } }];"
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e02",
       "name": "Check the request",
@@ -55,7 +55,7 @@
         "nodeCredentialType": "openAiApi",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ model: $json.model, messages: [ ...($json.system_prompt ? [{ role: 'system', content: $json.system_prompt }] : []), { role: 'user', content: $json.user_prompt } ], max_completion_tokens: $json.max_output_tokens }) }}",
+        "jsonBody": "={{ JSON.stringify($json.request_body) }}",
         "options": {
           "response": {
             "response": {
@@ -66,7 +66,7 @@
         }
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e04",
-      "name": "OpenAI: one call, no tools",
+      "name": "OpenAI: one model call (runs no tool)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -92,7 +92,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ model: $json.model, max_tokens: $json.max_output_tokens, ...($json.system_prompt ? { system: $json.system_prompt } : {}), messages: [ { role: 'user', content: $json.user_prompt } ] }) }}",
+        "jsonBody": "={{ JSON.stringify($json.request_body) }}",
         "options": {
           "response": {
             "response": {
@@ -103,7 +103,7 @@
         }
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e05",
-      "name": "Anthropic: one call, no tools",
+      "name": "Anthropic: one model call (runs no tool)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -114,7 +114,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const r = $input.first().json;\nconst req = $('Check the request').first().json;\nconst errorText = (e) => (typeof e === 'string' ? e : e && (e.message || (e.error && e.error.message))) || JSON.stringify(e);\nif (r.error) {\n  return [{ json: { answer: null, model: req.model, input_tokens: null, output_tokens: null, error: errorText(r.error) } }];\n}\nconst msg = r.choices && r.choices[0] && r.choices[0].message;\nconst usage = r.usage || {};\nreturn [{ json: {\n  answer: msg ? (msg.content || '') : null,\n  model: r.model || req.model,\n  input_tokens: usage.prompt_tokens ?? null,\n  output_tokens: usage.completion_tokens ?? null,\n  error: msg ? null : 'The model returned no answer',\n} }];"
+        "jsCode": "const r = $input.first().json;\nconst req = $('Check the request').first().json;\nconst errorText = (e) => (typeof e === 'string' ? e : e && (e.message || (e.error && e.error.message))) || JSON.stringify(e);\nif (r.error) {\n  return [{ json: { answer: null, tool_calls: [], model: req.model, input_tokens: null, output_tokens: null, error: errorText(r.error) } }];\n}\nconst msg = r.choices && r.choices[0] && r.choices[0].message;\nconst usage = r.usage || {};\n// tool calls the model asks for are returned to the sidecar, never run here\nconst tool_calls = msg && Array.isArray(msg.tool_calls)\n  ? msg.tool_calls.filter((c) => c && c.function).map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments }))\n  : [];\nreturn [{ json: {\n  answer: msg ? (msg.content || (tool_calls.length ? null : '')) : null,\n  tool_calls,\n  model: r.model || req.model,\n  input_tokens: usage.prompt_tokens ?? null,\n  output_tokens: usage.completion_tokens ?? null,\n  error: msg ? null : 'The model returned no answer',\n} }];"
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e06",
       "name": "OpenAI answer",
@@ -127,7 +127,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const r = $input.first().json;\nconst req = $('Check the request').first().json;\nconst errorText = (e) => (typeof e === 'string' ? e : e && (e.message || (e.error && e.error.message))) || JSON.stringify(e);\nif (r.error || r.type === 'error') {\n  return [{ json: { answer: null, model: req.model, input_tokens: null, output_tokens: null, error: errorText(r.error || r) } }];\n}\nconst parts = Array.isArray(r.content) ? r.content.filter((c) => c.type === 'text').map((c) => c.text) : null;\nconst usage = r.usage || {};\nreturn [{ json: {\n  answer: parts ? parts.join('') : null,\n  model: r.model || req.model,\n  input_tokens: usage.input_tokens ?? null,\n  output_tokens: usage.output_tokens ?? null,\n  error: parts ? null : 'The model returned no answer',\n} }];"
+        "jsCode": "const r = $input.first().json;\nconst req = $('Check the request').first().json;\nconst errorText = (e) => (typeof e === 'string' ? e : e && (e.message || (e.error && e.error.message))) || JSON.stringify(e);\nif (r.error || r.type === 'error') {\n  return [{ json: { answer: null, tool_calls: [], model: req.model, input_tokens: null, output_tokens: null, error: errorText(r.error || r) } }];\n}\nconst content = Array.isArray(r.content) ? r.content : null;\nconst text = content ? content.filter((c) => c.type === 'text').map((c) => c.text).join('') : null;\n// tool calls the model asks for are returned to the sidecar, never run here\nconst tool_calls = content ? content.filter((c) => c.type === 'tool_use').map((c) => ({ id: c.id, name: c.name, arguments: c.input || {} })) : [];\nconst usage = r.usage || {};\nreturn [{ json: {\n  answer: content ? (text || (tool_calls.length ? null : '')) : null,\n  tool_calls,\n  model: r.model || req.model,\n  input_tokens: usage.input_tokens ?? null,\n  output_tokens: usage.output_tokens ?? null,\n  error: content ? null : 'The model returned no answer',\n} }];"
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e07",
       "name": "Anthropic answer",
@@ -141,7 +141,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ JSON.stringify({ answer: $json.answer ?? null, model: $json.model ?? null, input_tokens: $json.input_tokens ?? null, output_tokens: $json.output_tokens ?? null, error: $json.error ?? null }) }}",
+        "responseBody": "={{ JSON.stringify({ template_version: 2, answer: $json.answer ?? null, tool_calls: $json.tool_calls ?? [], model: $json.model ?? null, input_tokens: $json.input_tokens ?? null, output_tokens: $json.output_tokens ?? null, error: $json.error ?? null }) }}",
         "options": {}
       },
       "id": "7d0c1a52-3e61-4b8a-9f0e-1a2b3c4d5e08",
@@ -181,14 +181,14 @@
       "main": [
         [
           {
-            "node": "OpenAI: one call, no tools",
+            "node": "OpenAI: one model call (runs no tool)",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Anthropic: one call, no tools",
+            "node": "Anthropic: one model call (runs no tool)",
             "type": "main",
             "index": 0
           }
@@ -202,7 +202,7 @@
         ]
       ]
     },
-    "OpenAI: one call, no tools": {
+    "OpenAI: one model call (runs no tool)": {
       "main": [
         [
           {
@@ -213,7 +213,7 @@
         ]
       ]
     },
-    "Anthropic: one call, no tools": {
+    "Anthropic: one model call (runs no tool)": {
       "main": [
         [
           {

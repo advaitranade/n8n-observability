@@ -24,7 +24,7 @@ const drivers: Array<{ name: string; make: () => Driver; enabled: boolean }> = [
   { name: 'sqlite', make: () => sqliteDriver(':memory:'), enabled: true },
   { name: 'postgres', make: () => postgresDriver(PG_URL!), enabled: Boolean(PG_URL) },
 ];
-const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays', 'comparisons', 'comparison_ratings', 'run_model_tokens'];
+const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays', 'comparisons', 'comparison_ratings', 'run_model_tokens', 'agent_tool_runs', 'tool_kinds'];
 
 type Obj = Record<string, any>;
 const json = (p: string): Obj => JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8'));

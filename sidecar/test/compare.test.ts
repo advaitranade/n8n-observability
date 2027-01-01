@@ -16,7 +16,7 @@ const drivers: Array<{ name: string; make: () => Driver; enabled: boolean }> = [
   { name: 'sqlite', make: () => sqliteDriver(':memory:'), enabled: true },
   { name: 'postgres', make: () => postgresDriver(PG_URL!), enabled: Boolean(PG_URL) },
 ];
-const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays', 'comparisons'];
+const TABLES = ['executions', 'webhook_payloads', 'sidecar_meta', 'signature_backup_v1', 'signature_backup_v2', 'daily_workflow_totals', 'reviews', 'error_group_state', 'trace_nodes', 'replays', 'comparisons', 'agent_tool_runs', 'tool_kinds'];
 
 type Obj = Record<string, any>;
 const json = (p: string): Obj => JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8'));
@@ -88,7 +88,8 @@ for (const d of drivers) {
     it('plans first: the number of calls, the limit, and which answers can be replayed; nothing is called', async () => {
       const { app: a, replayFetch } = await start();
       const plan = (await post(a, '/api/comparisons/plan', { cases: [case1042, { ...case1042, node_name: 'Nope' }], variants })).json();
-      expect(plan).toMatchObject({ calls: 4, max_calls: 6, within_limit: true, enabled: true });
+      // an answer with no prompt makes no call
+      expect(plan).toMatchObject({ calls: 2, max_calls: 6, within_limit: true, enabled: true, baseline: false, estimated: false });
       expect(plan.cases).toEqual([
         expect.objectContaining({ node_name: 'AI Agent', available: true, source: 'n8n', model: 'gpt-4o-mini' }),
         expect.objectContaining({ node_name: 'Nope', available: false }),
@@ -106,21 +107,22 @@ for (const d of drivers) {
       expect(unconfirmed.statusCode).toBe(409);
       expect(unconfirmed.json()).toMatchObject({ error: 'confirm_calls', calls: 2 });
       expect((await post(a, '/api/comparisons', { cases: [case1042], variants, confirm_calls: 3 })).statusCode).toBe(409);
-      const many = Array.from({ length: 4 }, (_, i) => ({ ...case1042, run_index: i }));
-      const tooMany = await post(a, '/api/comparisons', { cases: many, variants, confirm_calls: 8 });
+      await a.close();
+      const { app: b } = await start({ ...ON, replayMaxCalls: 1 });
+      const tooMany = await post(b, '/api/comparisons', { cases: [case1042], variants, confirm_calls: 2 });
       expect(tooMany.statusCode).toBe(409);
-      expect(tooMany.json()).toMatchObject({ error: 'too_many_calls', message: expect.stringMatching(/8 model calls; the limit is 6/) });
-      expect((await post(a, '/api/comparisons', { cases: [case1042], variants: [variants[0]] , confirm_calls: 1 })).statusCode).toBe(400);
+      expect(tooMany.json()).toMatchObject({ error: 'too_many_calls', message: expect.stringMatching(/up to 2 model calls; the limit is 1/) });
+      expect((await post(b, '/api/comparisons', { cases: [case1042], variants: [variants[0]] , confirm_calls: 1 })).statusCode).toBe(400);
       expect(replayFetch).not.toHaveBeenCalled();
     });
 
     it('replays each answer with each variant and saves the answers side by side, with tokens, time and errors', async () => {
       const { app: a, replayFetch } = await start();
       const three = [...variants, { provider: 'openai', model: 'broken-model', label: 'Broken' }];
-      const res = await post(a, '/api/comparisons', { name: 'Cheaper models', cases: [case1042, { ...case1042, node_name: 'Nope' }], variants: three, confirm_calls: 6 });
+      const res = await post(a, '/api/comparisons', { name: 'Cheaper models', cases: [case1042, { ...case1042, node_name: 'Nope' }], variants: three, confirm_calls: 3 });
       expect(res.statusCode).toBe(202);
       const cmp = await finished(a, res.json().id);
-      expect(cmp).toMatchObject({ name: 'Cheaper models', status: 'done', calls_planned: 6, calls_done: 6 });
+      expect(cmp).toMatchObject({ name: 'Cheaper models', status: 'done', calls_planned: 3, calls_done: 3 });
       // the answer without a prompt makes no model call
       expect(replayFetch).toHaveBeenCalledTimes(3);
       const sent = replayFetch.mock.calls.map((c) => JSON.parse(String(c[1]!.body)));

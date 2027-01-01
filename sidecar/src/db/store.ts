@@ -5,6 +5,8 @@ import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
 import { maskText } from '../privacy.js';
 import type { Rating } from '../score.js';
 import { randomUUID } from 'node:crypto';
+import type { StoredAgentRun } from '../types.js';
+import type { ToolKind } from '../tools.js';
 import type { AlertKind, Comparison, DailyTotal, DueAlert, ErrorGroupState, ExecutionFilters, ExecutionRow, Replay, ReplayInput, Review, ReviewInput, ReviewState, ReviewVerdict, Stats, TelemetryEvent, TraceNode, TraceSummary, WebhookPayload } from '../types.js';
 
 export type Dialect = 'sqlite' | 'postgres';
@@ -99,6 +101,17 @@ export interface Store {
   deleteRating(comparisonId: string, target: string, rater: Rating['rater']): Promise<void>;
   judgeProgress(id: string, update: { status: 'running' | 'done' | 'interrupted'; done: number; planned?: number; provider?: string; model?: string }): Promise<void>;
   saveModelTokens(executionId: string, rows: ModelTokens[], source: 'execution' | 'trace'): Promise<void>;
+  /** Replaces the saved tool calls of a run's agents (already masked and hashed), and marks the run as read for them. */
+  saveAgentToolRuns(executionId: string, workflowId: string | null, runs: Omit<StoredAgentRun, 'execution_id' | 'workflow_id' | 'created_at'>[]): Promise<void>;
+  agentToolRuns(executionId: string): Promise<StoredAgentRun[]>;
+  /** The latest saved agent runs of a workflow (for its tool list). */
+  workflowAgentRuns(workflowId: string, limit?: number): Promise<StoredAgentRun[]>;
+  markToolCallsRead(executionId: string): Promise<void>;
+  /** Runs read before tool calls were saved, that may have some (they used tokens). */
+  needingToolCalls(limit: number): Promise<ExecutionRow[]>;
+  /** Your read/write labels per tool of a workflow. */
+  toolKinds(workflowId: string): Promise<Map<string, ToolKind>>;
+  setToolKind(workflowId: string, toolName: string, kind: ToolKind | null): Promise<void>;
   /** A small value kept across restarts (sidecar_meta). */
   getMeta(key: string): Promise<string | null>;
   setMeta(key: string, value: string): Promise<void>;
@@ -352,6 +365,26 @@ function ddl(dialect: Dialect): string[] {
       duration_ms INTEGER,
       created_at BIGINT NOT NULL,
       PRIMARY KEY (comparison_id, target, rater)
+    )`,
+    // The tool calls of each agent run, in order, for replays: masked arguments and responses, and keyed hashes of
+    // the original argument values (never the values). Kept as long as the run is.
+    `CREATE TABLE IF NOT EXISTS agent_tool_runs (
+      execution_id TEXT NOT NULL,
+      agent_node TEXT NOT NULL,
+      agent_run INTEGER NOT NULL,
+      workflow_id TEXT,
+      data_json TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (execution_id, agent_node, agent_run)
+    )`,
+    'CREATE INDEX IF NOT EXISTS ix_agent_tool_runs_workflow ON agent_tool_runs (workflow_id, created_at)',
+    // Your read/write label of a workflow's tool, over the automatic one.
+    `CREATE TABLE IF NOT EXISTS tool_kinds (
+      workflow_id TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      PRIMARY KEY (workflow_id, tool_name)
     )`,
     // Per error group (signature and failed node, '' for none): open or marked fixed, and its pending alert.
     `CREATE TABLE IF NOT EXISTS run_model_tokens (
@@ -703,8 +736,34 @@ function replayRow(r: Record<string, unknown>): Replay {
     original_model: strOrNull(r.original_model),
     original_answer: strOrNull(r.original_answer),
     original_tools: tools,
+    tool_mode: r.tool_mode === 'agent' || r.tool_mode === 'no_tool_data' ? r.tool_mode : null,
+    agent: jsonObject(r.agent_json) as Replay['agent'],
     comparison_id: strOrNull(r.comparison_id),
     variant_index: numOrNull(r.variant_index),
+    created_at: Number(r.created_at),
+  };
+}
+
+function jsonObject(v: unknown): Record<string, unknown> | null {
+  if (typeof v !== 'string' || !v) {
+    return null;
+  }
+  try {
+    const o: unknown = JSON.parse(v);
+    return typeof o === 'object' && o !== null && !Array.isArray(o) ? (o as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function agentRunRow(r: Record<string, unknown>): StoredAgentRun {
+  const d = jsonObject(r.data_json) ?? {};
+  return {
+    ...(d as unknown as StoredAgentRun),
+    execution_id: String(r.execution_id),
+    agent_node: String(r.agent_node),
+    agent_run: Number(r.agent_run),
+    workflow_id: strOrNull(r.workflow_id),
     created_at: Number(r.created_at),
   };
 }
@@ -778,6 +837,9 @@ export class SqlStore implements Store {
     await this.ensureColumn('run_model_tokens', 'searches', 'BIGINT');
     await this.ensureColumn('replays', 'comparison_id', 'TEXT');
     await this.ensureColumn('replays', 'variant_index', 'INTEGER');
+    await this.ensureColumn('replays', 'tool_mode', 'TEXT');
+    await this.ensureColumn('replays', 'agent_json', 'TEXT');
+    await this.ensureColumn('executions', 'tool_calls_at', 'BIGINT');
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_replays_comparison ON replays (comparison_id, variant_index)');
     await this.ensureColumn('comparisons', 'judge_status', 'TEXT');
     await this.ensureColumn('comparisons', 'judge_provider', 'TEXT');
@@ -1313,6 +1375,63 @@ export class SqlStore implements Store {
   }
 
   /** Marks a run whose execution data cannot give per-model tokens (n8n no longer has it): not asked for again. */
+  async saveAgentToolRuns(executionId: string, workflowId: string | null, runs: Omit<StoredAgentRun, 'execution_id' | 'workflow_id' | 'created_at'>[]): Promise<void> {
+    await this.db.query('DELETE FROM agent_tool_runs WHERE execution_id = ?', [executionId]);
+    const now = Date.now();
+    for (const r of runs) {
+      await this.db.query('INSERT INTO agent_tool_runs (execution_id, agent_node, agent_run, workflow_id, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
+        executionId,
+        r.agent_node,
+        r.agent_run,
+        workflowId,
+        JSON.stringify(r),
+        now,
+      ]);
+    }
+    await this.markToolCallsRead(executionId);
+  }
+
+  async agentToolRuns(executionId: string): Promise<StoredAgentRun[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM agent_tool_runs WHERE execution_id = ? ORDER BY agent_node, agent_run', [executionId]);
+    return rows.map(agentRunRow);
+  }
+
+  async workflowAgentRuns(workflowId: string, limit = 20): Promise<StoredAgentRun[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM agent_tool_runs WHERE workflow_id = ? ORDER BY created_at DESC LIMIT ?', [workflowId, limit]);
+    return rows.map(agentRunRow);
+  }
+
+  async markToolCallsRead(executionId: string): Promise<void> {
+    await this.db.query('UPDATE executions SET tool_calls_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
+  }
+
+  async needingToolCalls(limit: number): Promise<ExecutionRow[]> {
+    const rows = await this.db.query(
+      `SELECT * FROM executions
+       WHERE execution_id IS NOT NULL AND status NOT IN ('running', 'waiting', 'unknown') AND tool_calls_at IS NULL
+         AND data_read_at IS NOT NULL AND token_count IS NOT NULL AND token_count > 0
+       ORDER BY ts DESC LIMIT ?`,
+      [limit]
+    );
+    return rows.map(toRow);
+  }
+
+  async toolKinds(workflowId: string): Promise<Map<string, ToolKind>> {
+    const rows = await this.db.query<{ tool_name: string; kind: string }>('SELECT tool_name, kind FROM tool_kinds WHERE workflow_id = ?', [workflowId]);
+    return new Map(rows.filter((r) => r.kind === 'read' || r.kind === 'write').map((r) => [String(r.tool_name), r.kind as ToolKind]));
+  }
+
+  async setToolKind(workflowId: string, toolName: string, kind: ToolKind | null): Promise<void> {
+    if (kind === null) {
+      await this.db.query('DELETE FROM tool_kinds WHERE workflow_id = ? AND tool_name = ?', [workflowId, toolName]);
+      return;
+    }
+    await this.db.query(
+      'INSERT INTO tool_kinds (workflow_id, tool_name, kind, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (workflow_id, tool_name) DO UPDATE SET kind = excluded.kind, updated_at = excluded.updated_at',
+      [workflowId, toolName, kind, Date.now()]
+    );
+  }
+
   async markModelTokensRead(executionId: string): Promise<void> {
     await this.db.query('UPDATE executions SET model_tokens_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
   }
@@ -1686,6 +1805,7 @@ export class SqlStore implements Store {
     );
     // replays and comparisons follow the same retention, by when they were made
     await this.db.query('DELETE FROM run_model_tokens WHERE NOT EXISTS (SELECT 1 FROM executions e WHERE e.execution_id = run_model_tokens.execution_id)');
+    await this.db.query('DELETE FROM agent_tool_runs WHERE NOT EXISTS (SELECT 1 FROM executions e WHERE e.execution_id = agent_tool_runs.execution_id)');
     await this.db.query('DELETE FROM replays WHERE created_at < ?', [olderThanTs]);
     await this.db.query("DELETE FROM comparisons WHERE created_at < ? AND status <> 'running'", [olderThanTs]);
     await this.db.query('DELETE FROM comparison_ratings WHERE NOT EXISTS (SELECT 1 FROM comparisons c WHERE c.id = comparison_ratings.comparison_id)');
@@ -1799,6 +1919,8 @@ export class SqlStore implements Store {
       id: randomUUID(),
       comparison_id: input.comparison_id ?? null,
       variant_index: input.variant_index ?? null,
+      tool_mode: input.tool_mode ?? null,
+      agent: input.agent ?? null,
       created_at: Date.now(),
       system_prompt: mask(input.system_prompt),
       user_prompt: mask(input.user_prompt),
@@ -1809,11 +1931,11 @@ export class SqlStore implements Store {
     await this.db.query(
       `INSERT INTO replays (id, execution_id, node_name, run_index, workflow_id, workflow_name, source, provider, model, answer_model, system_prompt,
          user_prompt, edited, answer, error, input_tokens, output_tokens, duration_ms, original_model, original_answer, original_tools, created_at,
-         comparison_id, variant_index)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         comparison_id, variant_index, tool_mode, agent_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [r.id, r.execution_id, r.node_name, r.run_index, r.workflow_id, r.workflow_name, r.source, r.provider, r.model, r.answer_model, r.system_prompt,
         r.user_prompt, r.edited ? 1 : 0, r.answer, r.error, r.input_tokens, r.output_tokens, r.duration_ms, r.original_model, r.original_answer,
-        JSON.stringify(r.original_tools), r.created_at, r.comparison_id, r.variant_index]
+        JSON.stringify(r.original_tools), r.created_at, r.comparison_id, r.variant_index, r.tool_mode, r.agent ? JSON.stringify(r.agent) : null]
     );
     return r;
   }

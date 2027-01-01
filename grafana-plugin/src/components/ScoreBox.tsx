@@ -130,6 +130,9 @@ export const ScoreBox: React.FC<Props> = ({ client, comparisonId }) => {
   const small = (n: number) => n > 0 && n < score.few_examples;
   const fewest = (m: 'exact' | 'blind' | 'judge') =>
     Math.min(...score.variants.map((v) => v[m].n).filter((n) => n > 0), Infinity);
+  const hasBaseline = score.variants.some((v) => v.baseline);
+  const diverged = score.variants.reduce((n, v) => n + (v.diverged ?? 0), 0);
+  const noToolData = score.variants.reduce((n, v) => n + (v.no_tool_data ?? 0), 0);
 
   return (
     <div className={styles.box} data-testid="score-box">
@@ -148,13 +151,22 @@ export const ScoreBox: React.FC<Props> = ({ client, comparisonId }) => {
             <th className={styles.th}>
               AI judge <Badge text="AI opinion" color="orange" icon="ai" />
             </th>
+            <th className={styles.th}>Same as the original answer</th>
+            {hasBaseline && <th className={styles.th}>Same as the original model&apos;s replay</th>}
+            {(diverged > 0 || noToolData > 0) && <th className={styles.th}>Left out / labelled</th>}
           </tr>
         </thead>
         <tbody>
           {score.variants.map((v) => (
             <tr key={v.label} data-testid="score-row">
               <td className={styles.td}>
-                <strong>{v.label}</strong>: {v.model}
+                {v.baseline ? (
+                  <strong>Original model</strong>
+                ) : (
+                  <>
+                    <strong>{v.label}</strong>: {v.model}
+                  </>
+                )}
                 {v.own_system_prompt ? <span className={styles.muted}> (own system prompt)</span> : null}
               </td>
               <td className={styles.td}>{tally(v.exact)}</td>
@@ -168,6 +180,21 @@ export const ScoreBox: React.FC<Props> = ({ client, comparisonId }) => {
                   </span>
                 )}
               </td>
+              <td className={styles.td}>{v.vs_original ? tally(v.vs_original) : null}</td>
+              {hasBaseline && (
+                <td className={styles.td}>
+                  {v.vs_baseline ? tally(v.vs_baseline) : <span className={styles.muted}>is the baseline</span>}
+                </td>
+              )}
+              {(diverged > 0 || noToolData > 0) && (
+                <td className={styles.td} data-testid="score-left-out">
+                  <span className={styles.muted}>
+                    {v.diverged ? `${v.diverged} diverged` : ''}
+                    {v.diverged && v.no_tool_data ? ' · ' : ''}
+                    {v.no_tool_data ? `${v.no_tool_data} no tool data` : ''}
+                  </span>
+                </td>
+              )}
             </tr>
           ))}
           {score.original.blind.n > 0 && (
@@ -178,10 +205,25 @@ export const ScoreBox: React.FC<Props> = ({ client, comparisonId }) => {
               </td>
               <td className={styles.td}>{tally(score.original.blind)}</td>
               <td className={styles.td} />
+              <td className={styles.td} />
+              {hasBaseline && <td className={styles.td} />}
+              {(diverged > 0 || noToolData > 0) && <td className={styles.td} />}
             </tr>
           )}
         </tbody>
       </table>
+      {diverged > 0 && (
+        <div className={styles.muted} data-testid="score-diverged">
+          {diverged} agent {diverged === 1 ? 'answer' : 'answers'} diverged (a tool call with no saved response) and{' '}
+          {diverged === 1 ? 'is' : 'are'} left out of every score.
+        </div>
+      )}
+      {noToolData > 0 && (
+        <div className={styles.muted}>
+          {noToolData} {noToolData === 1 ? 'answer has' : 'answers have'} no tool data: replayed with no tools, so not
+          agent tests.
+        </div>
+      )}
       <ul className={styles.verdicts} data-testid="score-verdicts">
         <li>{verdict(score, 'exact', 'Exact match')}</li>
         <li>{verdict(score, 'blind', 'Your blind rating')}</li>
@@ -224,6 +266,12 @@ export const ScoreBox: React.FC<Props> = ({ client, comparisonId }) => {
                 <div key={a.token} className={styles.blindAnswer} data-testid="blind-answer">
                   <strong>{a.label}</strong>
                   <pre className={styles.answer}>{a.text}</pre>
+                  {(a.would_send ?? []).map((w, i) => (
+                    <div key={i} className={styles.muted} data-testid="blind-would-send">
+                      Would have called <code>{w.tool_name}</code> (not run){w.assumed ? ' · approval assumed' : ''}:
+                      <pre className={styles.answer}>{JSON.stringify(w.arguments, null, 2)}</pre>
+                    </div>
+                  ))}
                   <div className={styles.row}>
                     <Button
                       size="sm"
