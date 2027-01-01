@@ -179,7 +179,7 @@ These are calls *from* n8n *to* the sidecar. n8n Cloud can only reach a public a
   When runs carry a **correlation id** (see below), items are counted by it instead, and the message is only the fallback for runs without one. Correlation ids show with a link icon; clicking one lists the group's runs with that id.
   Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
-- **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors, then a **score** against your own reviews (see *Compare* and *Score*)
+- **Replay** tab (comparisons): pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors, then a **score** against your own reviews (see *Compare* and *Score*)
 - **Cost** view, a *Cost* column and the cost in the drawer: tokens per model times the model prices (fetched automatically from LiteLLM's list, or set in your prices file), per run, per workflow and per model, and per comparison (see *Cost*)
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
@@ -192,7 +192,7 @@ These are calls *from* n8n *to* the sidecar. n8n Cloud can only reach a public a
   - the run's **correlation id** in the header; click it to list every run with that id, whatever its status or error group
   - **Open in n8n** and **Copy ID** buttons
 
-Panel options: *Default view* can also be *Compare* or *Cost*. *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
+Panel options: *Default view* can also be *Replay* or *Cost*. *Sidecar URL* (the dashboard sets it via the hidden `sidecar_url` constant), *Read token*, *n8n public URL override*, *Default view*, *Workflow filter* (supports `$workflow`), *Default status filter*, *Page size*, *Show summary stats*, *Auto refresh*.
 
 ## Sidecar API
 
@@ -274,7 +274,7 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
 - **Limits**: a replay may make its original tool calls + 2 model calls, at most `REPLAY_MAX_TOOL_STEPS` (10), and stops as soon as the model answers. Every call counts toward `REPLAY_MAX_CALLS` and the cost.
 - **The template must be the new one**: re-import `n8n-templates/telescope-replay.json` (version 2). An older Replay workflow can't pass tools, and the sidecar refuses agent replays through it with a message saying so.
 
-**Compare.** The panel's **Compare** view replays several saved AI answers with 2 to 4 variants at once, through the same Telescope Replay workflow, never the workflow itself: one model call per answer and variant, or for an agent an agent replay (above) with the same saved tool responses for every variant.
+**Compare.** The panel's **Replay** tab replays several saved AI answers with 2 to 4 variants at once, through the same Telescope Replay workflow, never the workflow itself: one model call per answer and variant, or for an agent an agent replay (above) with the same saved tool responses for every variant.
 
 - **Answers**: every reviewed answer is listed, and *Add to comparison* in the drawer adds any other one. Tick the ones to use.
 - **Variants**: each is a provider and model, and optionally a system prompt that replaces every answer's own (empty keeps it). The user prompt is always the answer's own.
@@ -465,6 +465,8 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 **Replay, Compare, Score and Cost.** On startup the sidecar adds the `replays`, `comparisons`, `comparison_ratings` and `run_model_tokens` tables and the `model_tokens_at` column; nothing existing changes. It then reads the tokens per model of stored runs n8n still has, once each, in the background. If you use your own compose file, add `PRICES_FILE: /prices/prices.json` and the volume `./prices:/prices:ro` to the sidecar.
 
 **Agent replays.** On startup the sidecar adds the `agent_tool_runs` and `tool_kinds` tables, and the `tool_calls_at` column on executions and `tool_mode` and `agent_json` on replays; nothing existing changes, and earlier replays and comparisons keep their results. It then saves the tool calls of stored runs n8n still has, once each, in the background. **Re-import `n8n-templates/telescope-replay.json`** in n8n (or replace the old Replay workflow's nodes with it) and attach your credentials again: agent replays need this version, plain replays work with either. `REPLAY_MAX_CALLS` now defaults to 60; set it if you want the old 20. If you use your own compose file, `REPLAY_MAX_TOOL_STEPS` and `TOOL_CALL_MAX_BYTES` are optional.
+
+**Agent replays, tool lists.** Once, on startup, the sidecar reads the runs whose tool calls it saved again from n8n, so a human review tool offers the model only the tools it gates, as n8n does. A run n8n no longer has keeps what was saved. An agent replay now starts from the agent's input, even when the agent resumed after an approval; earlier replays and comparisons keep their results.
 
 **Automatic prices.** On startup the sidecar adds the `searches` column to `run_model_tokens`; nothing existing changes. It downloads the price list in the background (the sidecar needs outbound HTTPS to `raw.githubusercontent.com`, or set `PRICES_AUTO_UPDATE=false`). Your `prices/prices.json` is now optional and still wins. Costs of runs from before the first download are marked **~**. If you use your own compose file, `PRICES_AUTO_UPDATE` and `PRICES_URL` are optional.
 

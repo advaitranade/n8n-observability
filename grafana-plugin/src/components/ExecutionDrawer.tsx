@@ -52,7 +52,7 @@ interface Props {
   onClose: () => void;
   /** Shows every run with this correlation id in the panel. */
   onShowCorrelation?: (correlationId: string) => void;
-  /** Adds an AI answer to the Compare view. */
+  /** Adds an AI answer to the Replay tab's comparison. */
   onPickStep?: (step: PickedStep) => void;
   /** Answers already added (execution, node, run). */
   pickedKeys?: string[];

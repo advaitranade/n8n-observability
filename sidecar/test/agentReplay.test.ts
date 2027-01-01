@@ -12,6 +12,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { postgresDriver, sqliteDriver } from '../src/db/index.js';
 import { SqlStore, type Driver } from '../src/db/store.js';
 import { createN8nClient } from '../src/n8n.js';
+import { agentInput } from '../src/replay.js';
 import { agentRunFor, extractToolCalls, hashKeyOf, toolNameOf, type SavedToolCall } from '../src/tools.js';
 
 const PG_URL = process.env.TEST_DATABASE_URL;
@@ -149,11 +150,25 @@ describe('saving the tool calls of an agent run', () => {
     // the wrapped sub-workflow belongs to the approval tool, not the agent
     expect(run.tools.map((t) => t.name)).toEqual(['Lookup_Customer', 'Send_Email', 'Approve']);
     expect(run.tools[2]).toMatchObject({ kind: 'write', input_schema: { properties: { Subject: { type: 'string' }, tool: { type: 'string' }, toolParameters: { type: 'object' } } } });
+    // the model can only pick a gated tool, as in n8n (not a made-up name), with that tool's arguments and description
+    expect(run.tools[2]!.input_schema).toMatchObject({ properties: { tool: { enum: ['Run_Sub'] }, toolParameters: { properties: { input: { type: 'string' } } } }, required: expect.arrayContaining(['tool', 'toolParameters']) });
+    expect(run.tools[2]!.description).toMatch(/approve first.*\n- Run_Sub: /s);
     expect(run.calls.find((c) => c.tool_name === 'Approve')).toMatchObject({ approval: 'approved', response: { data: { approved: true } } });
   });
 });
 
 // ------------------------------------------------------------------------------------------ matching
+
+describe("an agent replay's prompt", () => {
+  it("starts from the agent's input: the original's later AI and tool turns are left out, memory turns kept", () => {
+    const resumed = 'Human: Follow up with customer C-42\n\nAI: [{"name":"Send_Email","args":{"to":"ann@acme.com"},"type":"tool_call"}]\n\nTool: User rejected the tool call. STOP what you are doing.';
+    expect(agentInput(resumed)).toEqual({ user_prompt: 'Follow up with customer C-42', dropped: 2 });
+    const withMemory = 'Human: Who is C-42?\n\nAI: Ann at Acme.\n\nHuman: Follow up with her\n\nAI: calling Send_Email\n\nTool: sent';
+    expect(agentInput(withMemory)).toEqual({ user_prompt: 'Human: Who is C-42?\n\nAI: Ann at Acme.\n\nHuman: Follow up with her', dropped: 2 });
+    expect(agentInput('Follow up with customer C-42')).toEqual({ user_prompt: 'Follow up with customer C-42', dropped: 0 });
+    expect(agentInput('Human: a\n\nAI: b\n\nHuman: c')).toEqual({ user_prompt: 'Human: a\n\nAI: b\n\nHuman: c', dropped: 0 });
+  });
+});
 
 describe('matching a model tool call with a saved one', () => {
   const calls = () => saved().calls;
@@ -370,6 +385,11 @@ for (const d of drivers) {
     const READ = { 'x-read-token': 'r' };
     const ON: Partial<Config> = { readToken: 'r', replayWebhookUrl: WEBHOOK, replayWebhookToken: 't', replayMaxCalls: 60, replayMaxToolSteps: 10 };
 
+    // the run n8n returns; a test may swap it
+    let runOf2001: Obj = execution;
+    afterEach(() => {
+      runOf2001 = execution;
+    });
     async function start(overrides: Partial<Config> = ON) {
       const driver = d.make();
       for (const t of TABLES) {
@@ -382,7 +402,7 @@ for (const d of drivers) {
         expect(init?.method ?? 'GET').toBe('GET');
         const url = String(input);
         if (url.includes('/executions/2001')) {
-          return Response.json(execution);
+          return Response.json(runOf2001);
         }
         if (url.includes('/workflows/wf_tools')) {
           return Response.json(workflow);
@@ -435,6 +455,36 @@ for (const d of drivers) {
       const everything = [JSON.stringify(src), JSON.stringify(body), (await a.inject({ url: '/api/executions/2001/replays', headers: READ })).body, (await a.inject({ url: '/api/workflows/wf_tools/tools', headers: READ })).body].join('');
       expect(everything).not.toContain(hex);
       expect(everything).not.toMatch(/arg_hashes|email_hashes|ann@acme\.com/);
+    });
+
+    it('marks runs with saved tool calls to be read again, and keeps what was saved until they are', async () => {
+      const { store } = await start();
+      expect((await store.needingToolCalls(100)).map((r) => r.execution_id)).not.toContain('2001');
+      expect(await store.rereadToolCalls()).toBe(1);
+      expect((await store.needingToolCalls(100)).map((r) => r.execution_id)).toContain('2001');
+      expect(await store.agentToolRuns('2001')).toHaveLength(1);
+    });
+
+    it("starts from the agent's input when the agent resumed after an approval, not from the conversation so far", async () => {
+      // n8n's agent run starts when it resumes, so the first model call after it already has the original's tool turns
+      const later = (start: number, index: number) => {
+        const r = modelRun(start, index);
+        r.inputOverride.ai_languageModel[0]![0]!.json.messages = [
+          'System: You write renewal follow-ups\nHuman: Follow up with customer C-42\nAI: [{"name":"Send_Email","type":"tool_call"}]\nTool: User rejected the tool call. STOP what you are doing.',
+        ];
+        return r;
+      };
+      const runData = execution.data.resultData.runData;
+      runOf2001 = {
+        ...execution,
+        data: { resultData: { runData: { ...runData, 'AI Agent': [{ ...runData['AI Agent'][0], startTime: T0 + 5500, executionTime: 2500 }], 'OpenAI Chat Model': [modelRun(T0 + 50, 2), modelRun(T0 + 3000, 4), later(T0 + 6000, 6)] } } },
+      };
+      const { app: a } = await start();
+      const src = (await a.inject({ url: '/api/executions/2001/replay-source?node_name=AI%20Agent&run_index=0', headers: READ })).json();
+      expect(src.tool_data).toMatchObject({ calls: [{ tool_name: 'Lookup_Customer' }, { tool_name: 'Send_Email' }] });
+      expect(src.system_prompt).toBe('You write renewal follow-ups');
+      expect(src.user_prompt).toBe('Follow up with customer C-42');
+      expect(src.notes.join(' ')).toMatch(/starts from the agent's input.*\(2\)/);
     });
 
     it('compares models with the original model as the baseline: identical responses, a different recipient diverged and left out of the score', async () => {

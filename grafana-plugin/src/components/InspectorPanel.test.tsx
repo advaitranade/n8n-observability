@@ -77,6 +77,58 @@ describe('InspectorPanel empty results', () => {
   });
 });
 
+describe('InspectorPanel Replay tab', () => {
+  it('holds the comparisons, and says "Comparisons are off" only in that tab', async () => {
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/api/replay/status')) {
+        return jsonResponse({
+          enabled: false,
+          reason: 'Replay is off: set REPLAY_WEBHOOK_URL on the sidecar.',
+          providers: [],
+          max_output_tokens: 2048,
+        });
+      }
+      if (url.includes('/api/executions')) {
+        return jsonResponse({ total: 1, items: [okRow] });
+      }
+      if (url.includes('/api/stats')) {
+        return jsonResponse(stats);
+      }
+      if (url.includes('/api/reviews') || url.includes('/api/comparisons')) {
+        return jsonResponse({ items: [] });
+      }
+      return jsonResponse({ message: 'nope' }, 404);
+    }) as unknown as typeof fetch;
+    renderPanel();
+    await screen.findAllByTestId('execution-row');
+    expect(screen.queryByRole('radio', { name: /^Compare/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('compare-off')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: /^Replay/ }));
+    expect(await screen.findByTestId('compare-panel')).toBeInTheDocument();
+    expect(await screen.findByTestId('compare-off')).toHaveTextContent(/Comparisons are off.*REPLAY_WEBHOOK_URL/);
+    // the same comparison view as before: saved comparisons and the original-model option
+    expect(screen.getByTestId('compare-baseline')).toBeInTheDocument();
+    expect(screen.getByText('Saved comparisons')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: /^Executions/ }));
+    await waitFor(() => expect(screen.queryByTestId('compare-off')).not.toBeInTheDocument());
+  });
+
+  it('opens on the Replay tab when it is the default view', async () => {
+    global.fetch = jest.fn(async (url: string) =>
+      url.includes('/api/replay/status')
+        ? jsonResponse({ enabled: true, reason: null, providers: ['openai'], max_output_tokens: 2048 })
+        : url.includes('/api/reviews') || url.includes('/api/comparisons')
+          ? jsonResponse({ items: [] })
+          : jsonResponse(url.includes('/api/stats') ? stats : { total: 0, items: [] })
+    ) as unknown as typeof fetch;
+    renderPanel({ defaultView: 'compare' });
+    expect(await screen.findByTestId('compare-panel')).toBeInTheDocument();
+    expect(screen.queryByTestId('compare-off')).not.toBeInTheDocument();
+  });
+});
+
 describe('InspectorPanel', () => {
   let fetchMock: jest.Mock;
 

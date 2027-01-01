@@ -200,6 +200,26 @@ export function promptsOf(messages: Message[]): { system_prompt: string; user_pr
   };
 }
 
+/**
+ * The agent's input, for an agent replay: the prompt up to its last Human message. A model call later in the run
+ * (the agent resumed after an approval, or looped) carries the original's AI and tool turns after it; an agent
+ * replay makes its own turns, so those are left out. Memory turns before the last Human message are kept.
+ */
+export function agentInput(userPrompt: string): { user_prompt: string; dropped: number } {
+  const messages = splitLabelled(userPrompt);
+  let last = -1;
+  messages.forEach((m, i) => {
+    if (m.role === 'user') {
+      last = i;
+    }
+  });
+  const dropped = last < 0 ? 0 : messages.length - 1 - last;
+  if (dropped === 0) {
+    return { user_prompt: userPrompt, dropped: 0 };
+  }
+  return { user_prompt: promptsOf(messages.slice(0, last + 1)).user_prompt, dropped };
+}
+
 export function providerOf(nodeType: string | null | undefined, model: string | null | undefined): ReplayProvider | null {
   if (nodeType && /anthropic/i.test(nodeType)) {
     return 'anthropic';

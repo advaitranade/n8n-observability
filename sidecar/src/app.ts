@@ -18,7 +18,7 @@ import { groupSpans, traceEvent, traceModeOf, traceModelTokens } from './traces.
 import type { Comparison, ComparisonCase, ComparisonVariant, ExecutionRow, Replay, Review, TelemetryEvent } from './types.js';
 import { HelperRunFilter, REPLAY_PATH, WorkflowCatalog, webhookPathOf } from './workflows.js';
 import { JUDGE_SYSTEM_PROMPT, blindTargets, blindToken, caseKey, judgeUserPrompt, judgeVerdict, referenceOf, scoreComparison, seededShuffle } from './score.js';
-import { REPLAY_PROVIDERS, callReplayWebhook, sourceFromInspection, sourceFromReview, type ReplayCall, type ReplayProvider, type ReplaySource } from './replay.js';
+import { REPLAY_PROVIDERS, agentInput, callReplayWebhook, sourceFromInspection, sourceFromReview, type ReplayCall, type ReplayProvider, type ReplaySource } from './replay.js';
 import { createHash } from 'node:crypto';
 import { estimateCalls, runAgentReplay, type AgentCallRequest } from './agentReplay.js';
 import { agentRunFor, loadHashKey, type HashKey, type ToolKind } from './tools.js';
@@ -54,6 +54,8 @@ function autoPricesFile(config: Config): string | null {
 }
 
 const MAX_BATCH = 500;
+/** How saved tool lists are built; a change reads the saved runs again from n8n. */
+const TOOL_CALLS_VERSION = '2';
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -333,6 +335,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         .then((r) => r.checked + r.missing + r.failed > 0 && app.log.info(r, 'filled in token counts and waiting times'))
         .then(() => enricher.backfillModelTokens())
         .then((r) => r && r.checked + r.missing + r.failed > 0 && app.log.info(r, 'filled in tokens per model, for cost'))
+        // saved tool lists are read again once when how they are built changes (2: a human review tool names its gated tools);
+        // a run n8n no longer has keeps what was saved
+        .then(async () => {
+          if ((await store.getMeta('tool_calls_version')) !== TOOL_CALLS_VERSION) {
+            const n = await store.rereadToolCalls();
+            await store.setMeta('tool_calls_version', TOOL_CALLS_VERSION);
+            if (n > 0) {
+              app.log.info({ runs: n }, 'reading the saved tool calls of agent runs again, for an updated tool list');
+            }
+          }
+        })
         .then(() => enricher.backfillToolCalls())
         .then((r) => r && r.checked + r.missing + r.failed > 0 && app.log.info(r, 'saved the tool calls of stored agent runs, for replays'))
         .catch((err: unknown) => app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'execution data backfill failed'));
@@ -857,6 +870,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         return src;
       }
       const { run, kinds } = ctx;
+      // start from the agent's input: the replay makes its own AI and tool turns
+      const input = agentInput(src.user_prompt);
+      src.user_prompt = input.user_prompt;
       src.tool_data = {
         agent_node: run.agent_node,
         agent_run: run.agent_run,
@@ -869,6 +885,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       src.notes = [
         ...src.notes.filter((n) => !n.startsWith('The original answer could use tools')),
         `An agent replay: the model gets the original tools (${run.tools.map((t) => t.name).join(', ') || 'none'}), and each tool call it makes is answered with the response saved from the original run (${run.calls.length} saved). No tool is run; a write tool's call is shown as "would have called". At most ${src.tool_data.estimated_calls} model calls.`,
+        ...(input.dropped ? [`It starts from the agent's input: the original's later AI and tool turns (${input.dropped}) were left out of the prompt, since the replay makes its own.`] : []),
       ];
       return src;
     };

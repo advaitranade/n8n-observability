@@ -14,7 +14,7 @@ interface Props {
   /** null while loading, or when the sidecar could not say. */
   status: ReplayStatus | null;
   client: SidecarClient;
-  /** Adds this answer to the Compare view (when the panel offers it). */
+  /** Adds this answer to the Replay tab's comparison (when the panel offers it). */
   onAddToComparison?: () => void;
   added?: boolean;
 }
@@ -117,7 +117,7 @@ export const ReplayBox: React.FC<Props> = ({
             onClick={onAddToComparison}
             data-testid="compare-add"
           >
-            {added ? 'In Compare' : 'Add to comparison'}
+            {added ? 'In the Replay tab' : 'Add to comparison'}
           </Button>
         )}
         {status && !status.enabled && (

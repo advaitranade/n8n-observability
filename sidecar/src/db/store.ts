@@ -107,6 +107,8 @@ export interface Store {
   /** The latest saved agent runs of a workflow (for its tool list). */
   workflowAgentRuns(workflowId: string, limit?: number): Promise<StoredAgentRun[]>;
   markToolCallsRead(executionId: string): Promise<void>;
+  /** Marks the runs with saved tool calls to be read again (when how they are saved changes); returns how many. */
+  rereadToolCalls(): Promise<number>;
   /** Runs read before tool calls were saved, that may have some (they used tokens). */
   needingToolCalls(limit: number): Promise<ExecutionRow[]>;
   /** Your read/write labels per tool of a workflow. */
@@ -1403,6 +1405,14 @@ export class SqlStore implements Store {
 
   async markToolCallsRead(executionId: string): Promise<void> {
     await this.db.query('UPDATE executions SET tool_calls_at = ? WHERE execution_id = ?', [Date.now(), executionId]);
+  }
+
+  async rereadToolCalls(): Promise<number> {
+    const ids = await this.db.query<{ execution_id: string }>('SELECT DISTINCT execution_id FROM agent_tool_runs');
+    for (const { execution_id } of ids) {
+      await this.db.query('UPDATE executions SET tool_calls_at = NULL WHERE execution_id = ?', [execution_id]);
+    }
+    return ids.length;
   }
 
   async needingToolCalls(limit: number): Promise<ExecutionRow[]> {

@@ -99,7 +99,7 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
   });
   const view = viewState.forDefault === defaultView ? viewState.value : defaultView;
   const setView = (value: ViewMode) => setViewState({ forDefault: defaultView, value });
-  // AI answers picked in the drawer for the Compare view
+  // AI answers picked in the drawer for the Replay tab (its comparisons)
   const [picked, setPicked] = useState<PickedStep[]>([]);
   const pickStep = (step: PickedStep) =>
     setPicked((prev) => (prev.some((p) => stepKey(p) === stepKey(step)) ? prev : [...prev, step]));
@@ -425,7 +425,8 @@ export const InspectorPanel: React.FC<Props> = ({ options, width, height, timeRa
           options={[
             { label: 'Executions', value: 'executions', icon: 'list-ul' },
             { label: 'Error groups', value: 'groups', icon: 'layer-group' },
-            { label: picked.length ? `Compare (${picked.length})` : 'Compare', value: 'compare', icon: 'columns' },
+            // the Replay tab: comparisons of replayed answers ('compare' kept as the value, so saved default views still work)
+            { label: picked.length ? `Replay (${picked.length})` : 'Replay', value: 'compare', icon: 'sync' },
             { label: 'Cost', value: 'cost', icon: 'dollar-alt' },
           ]}
         />

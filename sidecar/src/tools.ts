@@ -324,6 +324,25 @@ function schemaOf(node: Obj | undefined, seenArgs: unknown[]): { schema: Obj; so
   return { schema: { type: 'object', properties: props, required: Object.keys(props) }, source: 'rebuilt' };
 }
 
+/**
+ * A human review tool (n8n's "…HitlTool") runs the tools connected into it once a person approves. The model picks
+ * one by name in "tool" and gives its arguments in "toolParameters", so those are limited to the gated tools, as in
+ * n8n; a schema rebuilt from the run alone would leave "tool" free text, and a model could make up a name.
+ */
+function withGatedTools(schema: Obj, description: string, gated: Array<{ name: string; node: Obj | undefined; args: unknown[] }>): { schema: Obj; description: string } {
+  if (!gated.length) {
+    return { schema, description };
+  }
+  const properties: Obj = { ...(isObj(schema.properties) ? schema.properties : {}) };
+  properties.tool = { type: 'string', enum: gated.map((g) => g.name), description: 'The tool to run once a person approves the call' };
+  if (gated.length === 1) {
+    properties.toolParameters = { ...schemaOf(gated[0]!.node, gated[0]!.args).schema, description: `The arguments for ${gated[0]!.name}` };
+  }
+  const required = [...new Set([...arr(schema.required).filter((x): x is string => typeof x === 'string'), 'tool', 'toolParameters'])];
+  const list = gated.map((g) => `- ${g.name}: ${descriptionOf(g.node, g.name)}`).join('\n');
+  return { schema: { ...schema, type: 'object', properties, required }, description: `${description}\n\nAsks a person to approve first, then runs one of these tools:\n${list}` };
+}
+
 function descriptionOf(node: Obj | undefined, name: string): string {
   const p = isObj(node?.parameters) ? node.parameters : {};
   const d = str(p.toolDescription) ?? str(p.description);
@@ -461,9 +480,15 @@ export function extractToolCalls(execution: Obj, workflow: Obj | null, opts: Ext
       const mine = agentRuns.length === 1 ? calls : calls.filter((c) => c.start !== null && c.start > prevEnd && (a.end === null || c.start <= a.end));
       const tools: ToolDefinition[] = toolNodes.map((n) => {
         const node = wfNodes.get(n);
-        const { schema, source } = schemaOf(node, calls.filter((c) => c.node === n).map((c) => argumentsOf(c.run)));
+        const seen = calls.filter((c) => c.node === n).map((c) => argumentsOf(c.run));
+        const own = schemaOf(node, seen);
         const k = autoKind(node);
-        return { name: toolNameOf(n), node_name: n, node_type: str(node?.type), description: descriptionOf(node, toolNameOf(n)), input_schema: schema, schema_source: source, kind: k.kind, kind_reason: k.reason };
+        // a human review tool: the tools connected into it, which it runs after approval
+        const gated = /hitl/i.test(str(node?.type) ?? '')
+          ? links.filter((l) => l.type === 'ai_tool' && l.to === n).map((l) => ({ name: toolNameOf(l.from), node: wfNodes.get(l.from), args: seen.filter(isObj).map((a) => a.toolParameters).filter((x) => x !== undefined) }))
+          : [];
+        const { schema, description } = withGatedTools(own.schema, descriptionOf(node, toolNameOf(n)), gated);
+        return { name: toolNameOf(n), node_name: n, node_type: str(node?.type), description, input_schema: schema, schema_source: own.source, kind: k.kind, kind_reason: k.reason };
       });
       out.push({
         agent_node: agent,
