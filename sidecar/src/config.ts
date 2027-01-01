@@ -1,3 +1,4 @@
+import { DEFAULT_PRICES_URL } from './autoPrices.js';
 import { DEFAULT_CORRELATION_ID_PATHS, parseCorrelationPaths } from './correlation.js';
 import { parseResultWorkflows, type ResultWorkflow } from './emptyResult.js';
 import { parseMaskFields } from './privacy.js';
@@ -79,6 +80,12 @@ export interface Config {
   replayMaxCalls: number;
   /** JSON file of model prices per million input and output tokens (PRICES_FILE). Unset: no prices. */
   pricesFile?: string;
+  /** Download model prices from LiteLLM's list on startup and every 24 hours (PRICES_AUTO_UPDATE, default true). */
+  pricesAutoUpdate: boolean;
+  /** Where the automatic prices come from (PRICES_URL, default LiteLLM's list on GitHub). */
+  pricesUrl: string;
+  /** Where the automatic prices are saved (default prices.auto.json next to the SQLite file: /data in compose). For tests. */
+  pricesAutoFile?: string;
   logLevel: string;
 }
 
@@ -155,6 +162,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     replayMaxOutputTokens: Math.max(1, int(env.REPLAY_MAX_OUTPUT_TOKENS, 2048)),
     replayMaxCalls: Math.max(1, int(env.REPLAY_MAX_CALLS, 20)),
     pricesFile: env.PRICES_FILE?.trim() || undefined,
+    pricesAutoUpdate: !/^(0|false|no|off)$/i.test(env.PRICES_AUTO_UPDATE?.trim() ?? ''),
+    pricesUrl: httpUrl(env.PRICES_URL, 'PRICES_URL') ?? DEFAULT_PRICES_URL,
     logLevel: env.LOG_LEVEL || 'info',
   };
 }

@@ -106,7 +106,7 @@ export interface Store {
   hasRunBefore(ts: number): Promise<boolean>;
   markModelTokensRead(executionId: string): Promise<void>;
   modelTokens(executionIds: string[]): Promise<Map<string, ModelTokens[]>>;
-  modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number }>>;
+  modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number; at: number }>>;
   needingModelTokens(limit: number): Promise<ExecutionRow[]>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
@@ -666,6 +666,7 @@ function modelTokensRow(r: Record<string, unknown>): ModelTokens {
     output_tokens: numOrNull(r.output_tokens),
     calls: Number(r.calls ?? 0),
     estimated: Number(r.estimated ?? 0) === 1,
+    ...(r.searches === null || r.searches === undefined ? {} : { searches: Number(r.searches) }),
   };
 }
 
@@ -774,6 +775,7 @@ export class SqlStore implements Store {
     await this.ensureColumn('executions', 'has_trace_event', 'INTEGER NOT NULL DEFAULT 0');
     await this.ensureColumn('executions', 'trace_json', 'TEXT');
     await this.ensureColumn('executions', 'model_tokens_at', 'BIGINT');
+    await this.ensureColumn('run_model_tokens', 'searches', 'BIGINT');
     await this.ensureColumn('replays', 'comparison_id', 'TEXT');
     await this.ensureColumn('replays', 'variant_index', 'INTEGER');
     await this.db.exec('CREATE INDEX IF NOT EXISTS ix_replays_comparison ON replays (comparison_id, variant_index)');
@@ -1287,8 +1289,8 @@ export class SqlStore implements Store {
     await this.db.query('DELETE FROM run_model_tokens WHERE execution_id = ?', [executionId]);
     for (const r of rows) {
       await this.db.query(
-        'INSERT INTO run_model_tokens (execution_id, model, input_tokens, output_tokens, calls, estimated, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [executionId, r.model, r.input_tokens, r.output_tokens, r.calls, r.estimated ? 1 : 0, source]
+        'INSERT INTO run_model_tokens (execution_id, model, input_tokens, output_tokens, calls, estimated, source, searches) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [executionId, r.model, r.input_tokens, r.output_tokens, r.calls, r.estimated ? 1 : 0, source, r.searches ?? null]
       );
     }
     if (source === 'execution') {
@@ -1329,19 +1331,35 @@ export class SqlStore implements Store {
     return out;
   }
 
-  /** Tokens per workflow and model of the counted runs in a time range (manual test runs are left out, as in the stats). */
-  async modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number }>> {
+  /**
+   * Tokens per workflow, model and hour of the counted runs in a time range (manual test runs are left out, as in
+   * the stats): each hour is priced as of its start. runs: the workflow's runs with tokens in the whole range.
+   */
+  async modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number; at: number }>> {
     const w = buildWhere({ from: range.from, to: range.to, workflow: range.workflow });
+    const counted = `(SELECT * FROM executions ${w.sql ? w.sql + ' AND' : 'WHERE'} ${COUNTED_RUN}) e JOIN run_model_tokens t ON t.execution_id = e.execution_id`;
+    const hour = 'CAST(e.ts / 3600000 AS INTEGER)';
     const rows = await this.db.query(
-      `SELECT COALESCE(e.workflow_id, '') AS workflow_id, MAX(e.workflow_name) AS workflow_name, t.model AS model,
+      `SELECT COALESCE(e.workflow_id, '') AS workflow_id, MAX(e.workflow_name) AS workflow_name, t.model AS model, ${hour} AS hour,
           SUM(t.input_tokens) AS input_tokens, SUM(t.output_tokens) AS output_tokens, SUM(t.calls) AS calls,
-          MAX(t.estimated) AS estimated, COUNT(DISTINCT e.execution_id) AS runs
-       FROM (SELECT * FROM executions ${w.sql ? w.sql + ' AND' : 'WHERE'} ${COUNTED_RUN}) e
-       JOIN run_model_tokens t ON t.execution_id = e.execution_id
-       GROUP BY COALESCE(e.workflow_id, ''), t.model`,
+          MAX(t.estimated) AS estimated, SUM(t.searches) AS searches, COUNT(t.searches) AS with_searches, COUNT(*) AS n
+       FROM ${counted}
+       GROUP BY COALESCE(e.workflow_id, ''), t.model, ${hour}`,
       w.params
     );
-    return rows.map((r) => ({ ...modelTokensRow(r), workflow_id: String(r.workflow_id), workflow_name: strOrNull(r.workflow_name), runs: Number(r.runs) }));
+    const runs = new Map(
+      (
+        await this.db.query(`SELECT COALESCE(e.workflow_id, '') AS workflow_id, COUNT(DISTINCT e.execution_id) AS runs FROM ${counted} GROUP BY COALESCE(e.workflow_id, '')`, w.params)
+      ).map((r) => [String(r.workflow_id), Number(r.runs)])
+    );
+    return rows.map((r) => {
+      const row = { ...modelTokensRow(r), workflow_id: String(r.workflow_id), workflow_name: strOrNull(r.workflow_name), runs: runs.get(String(r.workflow_id)) ?? 0, at: Number(r.hour) * 3_600_000 };
+      // some runs' searches are known and some are not: the total is not known
+      if (Number(r.with_searches) > 0 && Number(r.with_searches) < Number(r.n)) {
+        row.searches = null;
+      }
+      return row;
+    });
   }
 
   /** Finished runs with tokens (or not read yet) whose tokens per model were never read from their execution data. */

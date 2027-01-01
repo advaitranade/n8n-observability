@@ -173,8 +173,8 @@ for (const d of drivers) {
       await a.inject({ method: 'POST', url: '/ingest/run', payload: { execution_id: '3005', workflow_id: 'wf_a', status: 'success' } });
       const list = (await a.inject({ url: '/api/executions' })).json();
       const cost = Object.fromEntries(list.items.map((r: Obj) => [r.execution_id, r.cost]));
-      expect(cost['3001']).toEqual({ cost: 1, estimated: false, complete: true, currency: 'USD', unpriced_models: [] });
-      expect(cost['3002']).toEqual({ cost: 4, estimated: true, complete: false, currency: 'USD', unpriced_models: ['mystery-model'] });
+      expect(cost['3001']).toEqual({ cost: 1, estimated: false, price_estimated: false, complete: true, currency: 'USD', unpriced_models: [] });
+      expect(cost['3002']).toEqual({ cost: 4, estimated: true, price_estimated: false, complete: false, currency: 'USD', unpriced_models: ['mystery-model'] });
       expect(cost['3005']).toBeNull();
       const one = (await a.inject({ url: '/api/executions/3002/cost' })).json();
       expect(one.lines.find((l: Obj) => l.model === 'mystery-model')).toMatchObject({ price: null, cost: null, input_tokens: 100 });
@@ -185,8 +185,8 @@ for (const d of drivers) {
       const res = (await a.inject({ url: '/api/cost' })).json();
       expect(res.prices).toMatchObject({ loaded: true, currency: 'USD' });
       expect(res.workflows).toEqual([
-        { workflow_id: 'wf_a', workflow_name: 'Support Bot', runs: 2, input_tokens: 1_000_100, output_tokens: 1_000_010, cost: 5, estimated: true, complete: false, unpriced_models: ['mystery-model'] },
-        { workflow_id: 'wf_b', workflow_name: 'Triage', runs: 1, input_tokens: 100_000, output_tokens: 10_000, cost: 1.3, estimated: false, complete: true, unpriced_models: [] },
+        { workflow_id: 'wf_a', workflow_name: 'Support Bot', runs: 2, input_tokens: 1_000_100, output_tokens: 1_000_010, cost: 5, estimated: true, price_estimated: false, complete: false, unpriced_models: ['mystery-model'] },
+        { workflow_id: 'wf_b', workflow_name: 'Triage', runs: 1, input_tokens: 100_000, output_tokens: 10_000, cost: 1.3, estimated: false, price_estimated: false, complete: true, unpriced_models: [] },
       ]);
       expect(res.models.map((m: Obj) => [m.model, m.cost, m.calls])).toEqual([
         ['cheap-model', 5, 2],

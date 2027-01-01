@@ -22,7 +22,7 @@ Not affiliated with n8n or Grafana Labs.
 | `sidecar/` | Node.js + TypeScript + Fastify 5. Stores normalized execution telemetry and exposes the read API and the n8n proxy. |
 | `grafana-plugin/` | `@grafana/create-plugin` React panel **Telescope for n8n** (id `n8n-execution-inspector-panel`, unchanged so existing dashboards keep working). |
 | `n8n-templates/` | Importable workflows: `global-error-workflow.json`, `log-run-telemetry.json`, `error-group-alert.json` (alerts) and `telescope-replay.json` (replay). |
-| `prices/` | `prices.example.json`: copy it to `prices/prices.json` and fill in your model prices for *Cost*. Mounted read-only into the sidecar at `/prices`. |
+| `prices/` | `prices.example.json`: copy it to `prices/prices.json` to set or override model prices for *Cost* (optional: prices are also fetched automatically). Mounted read-only into the sidecar at `/prices`. |
 | `grafana-provisioning/` | Dashboard provider plus the **n8n Observability** dashboard (also set as Grafana's home dashboard). |
 | `dashboards/` | Shareable dashboard JSON for **Dashboards → New → Import** in any Grafana. See [dashboards/README.md](dashboards/README.md). |
 | `docker-compose.yml` | n8n, sidecar, Grafana, plus optional `postgres` and `build` profiles. |
@@ -180,7 +180,7 @@ These are calls *from* n8n *to* the sidecar. n8n Cloud can only reach a public a
   Each group has a **Status**: `open`, or `fixed` after you click **Mark fixed**. A fixed group opens again when it fails after that, and the sidecar can send an alert (see *Alerts*). **Reopen** opens it without an alert.
 - **Empty results**: a count of successful runs that returned nothing (see *Empty results* below). Click the tile or the *Empty results* toolbar button to list only those runs. A run whose own tag was kept shows a small marker next to its tag.
 - **Compare** view: pick saved AI answers and 2 to 4 variants (models, or another system prompt), confirm the number of model calls, and see the answers side by side with tokens, time and errors, then a **score** against your own reviews (see *Compare* and *Score*)
-- **Cost** view, a *Cost* column and the cost in the drawer: tokens per model times the prices in your prices file, per run, per workflow and per model, and per comparison (see *Cost*)
+- **Cost** view, a *Cost* column and the cost in the drawer: tokens per model times the model prices (fetched automatically from LiteLLM's list, or set in your prices file), per run, per workflow and per model, and per comparison (see *Cost*)
 - **Inspector drawer** (click a row), loaded live from n8n through the sidecar proxy:
   - every executed node in chronological order, with type, status, duration and a timeline bar; failed nodes expand automatically
   - expandable JSON viewers for each node's **Input** and **Output** (binary data shows metadata only; large lists and items are truncated)
@@ -220,8 +220,9 @@ Panel options: *Default view* can also be *Compare* or *Cost*. *Sidecar URL* (th
 | `GET` | `/api/comparisons` | Saved comparisons, newest first, with `status` (`running`, `done`, `interrupted`) and `calls_done` / `calls_planned` |
 | `GET` / `DELETE` | `/api/comparisons/:id` | One comparison with its `replays` (one per case and `variant_index`); delete removes it and its replays |
 | `GET` | `/api/polling` | How reading n8n goes: `last_poll_at`, `backlog`, `n8n_keeps_ms` (about how long n8n keeps runs, when seen), `rate_limit` and `warnings` (`deleted_before_read`, `short_retention`, `behind`, `rate_limited`, `poll_failed`) |
-| `GET` | `/api/prices` | The prices file as read: `path`, `loaded`, `currency`, `error` (what is wrong with it) and `prices` |
-| `GET` | `/api/cost` | `from`, `to`, `workflow`. Cost of the counted runs: `workflows` (runs, input/output tokens, `cost`), `models` (calls, tokens, `price`, `cost`) and `total`. `cost` is null for a model without a price; `estimated` marks costs from estimated tokens; `complete` is false when some model has no price |
+| `GET` | `/api/prices` | Your prices file as read (`path`, `loaded`, `currency`, `error`, `prices`, `updated_at`) and `auto`: the automatic prices (`enabled`, `used`, `fetched_at`, `checked_at`, `model_count`, `error` of the last download, `note`) |
+| `POST` | `/api/prices/refresh` | Downloads the automatic prices now and returns `ok`, `updated`, `error`, `changed` and `prices`. Needs `READ_TOKEN` to be set (409 otherwise, and when `PRICES_AUTO_UPDATE=false`) |
+| `GET` | `/api/cost` | `from`, `to`, `workflow`. Cost of the counted runs: `workflows` (runs, input/output tokens, `cost`), `models` (calls, tokens, `price`, `cost`) and `total`. `cost` is null for a model without a price; `estimated` marks costs from estimated tokens, `price_estimated` costs at the earliest known price; `complete` is false when some model has no price. Each `price` has `source` (`file` or `auto`), `since` and `updated_at`. Runs are priced as of their hour |
 | `GET` | `/api/executions/:id/cost` | The run's cost per model. Each row of `/api/executions` also has `cost` (null without tokens per model) |
 | `GET` | `/api/comparisons/:id/cost` | The cost of each variant's replays, of the AI judge's calls, and the total |
 | `GET` | `/api/comparisons/:id/score` | Each variant's `exact`, `blind` and `judge` tallies (`hits` of `n` examples), the reference set (`references`), `best` per method (null on a tie or with no examples) and the judge's progress |
@@ -276,15 +277,31 @@ Masking is one way: the original text is never stored. `MASK_FIELDS` also masks 
 
 The judge and your ratings see the saved, masked copies of the answers. Ratings are deleted with their comparison.
 
-**Cost.** Cost is input and output tokens per model times the prices in a JSON file you keep. Nothing is built in and nothing is guessed: a model the file doesn't name shows **no price set**, and a total that leaves such a model out ends in **+**. A cost made from tokens n8n estimated (the provider reported no usage) starts with **~**.
+**Cost.** Cost is input and output tokens per model (and searches, for rerank models) times the model's price. Nothing is guessed: a model without a price shows **no price set**, and a total that leaves such a model out ends in **+**. A cost made from tokens n8n estimated (the provider reported no usage), or priced at the earliest known price (below), starts with **~**.
+
+A price is looked up in this order:
+
+1. **Your prices file** (`prices/prices.json`, optional). It wins over everything and applies to every run, old and new.
+2. **The automatic prices**, from [LiteLLM](https://github.com/BerriAI/litellm)'s model price list (`model_prices_and_context_window.json`, MIT licence, © Berri AI). Thanks to the LiteLLM project for keeping it up to date.
+3. **No price set.**
+
+*How the automatic prices work.* The sidecar downloads the list in the background on startup and every 24 hours. A slow or failed download never delays or stops startup. Each price is converted to a price per million tokens and rounded to remove floating-point noise. Prices are saved to `/data/prices.auto.json` in the existing `sidecar_data` volume, written to a temporary file first and then renamed. Before a download is used it is checked: it must be valid JSON, under 50 MB, with sensible prices (no negative numbers or absurd values, no sign the units changed) and not far fewer models than last time (at least 80 %). If a check fails, the last good file is kept and the sidecar logs a warning; the *Cost* view shows the reason. Prices are dated. When a price changes, the new one applies from that download on, so older runs keep the cost they had. Runs older than the first download use the earliest known price and are marked **~**. The *Cost* view shows where each price came from, when the automatic prices were last updated, and a **Refresh prices** button (`POST /api/prices/refresh`, which needs `READ_TOKEN`). Automatic prices are in USD, so they are not used when your prices file sets another `currency`.
+
+*Matching.* A model matches only by its exact name (case ignored) or an alias, never a similar name. Automatic entries also match by the name without their maker's prefix: `mistral/mistral-large-latest` is `mistral-large-latest`, and n8n's Gemini name `models/gemini-2.5-flash` is `gemini-2.5-flash`. The provider's own entry wins over resellers: `gpt-4o-mini` is priced from OpenAI's entry, not `azure/gpt-4o-mini`. A reseller's entry (`azure/`, `perplexity/`, `openrouter/` and similar) matches only by its full name. If two equal entries disagree on the price, the model gets no price rather than a guess.
+
+*Rerank models* (for example n8n's *Reranker Cohere*) are priced per search, and only when the number of searches is known. The sidecar counts one search per call of up to 100 documents, as Cohere counts them, from the documents n8n recorded for each call. Cohere may count a document over about 500 tokens as more than one search. If a call's documents weren't recorded, the model shows **no price set**.
+
+**To override a price,** or add a model the list doesn't have:
 
 1. Copy `prices/prices.example.json` to `prices/prices.json` (the example sets no prices: keys that start with `_` are ignored).
-2. Under `models`, add each model by the name n8n records, with `input_per_million` and `output_per_million` from your provider's price page. Add `aliases` for other names of the same model (a dated name a provider answers with). `currency` defaults to `USD`.
+2. Under `models`, add each model by the name n8n records, with `input_per_million` and `output_per_million` (or `per_search` for a rerank model) from your provider's price page. Add `aliases` for other names of the same model (a dated name a provider answers with). `currency` defaults to `USD`.
 
    ```json
-   { "currency": "USD", "models": { "my-model": { "input_per_million": 0.5, "output_per_million": 1.5, "aliases": ["my-model-2026-01-01"] } } }
+   { "currency": "USD", "models": { "my-model": { "input_per_million": 0.5, "output_per_million": 1.5, "aliases": ["my-model-2026-01-01"] }, "my-reranker": { "per_search": 0.002 } } }
    ```
-3. Save. The sidecar reads the file again when it changes; no restart. An entry without both prices is skipped, and the *Cost* view says which.
+3. Save. The sidecar reads the file again when it changes; no restart. An entry with neither both token prices nor `per_search` is skipped, and the *Cost* view says which.
+
+**To turn automatic prices off,** set `PRICES_AUTO_UPDATE=false` in `.env` and recreate the sidecar. Nothing is downloaded, the saved file is not used, and only your prices file counts. To use your own copy of the list (same format), set `PRICES_URL`.
 
 Where the tokens come from: each AI call's input and output tokens and model, from n8n's execution data when the sidecar reads a run (once, after it finishes), else from n8n's trace spans. On startup the sidecar also reads, once each, stored runs with tokens that were read before cost existed and that n8n still has. Runs n8n no longer has keep their total tokens but have no cost. Shown:
 
@@ -379,7 +396,9 @@ Empty means no items, `{}`, `[]`, `null` or blank text, or an item holding only 
 | `REPLAY_TIMEOUT_SECONDS` | `120` | How long one replayed model call may take |
 | `REPLAY_MAX_OUTPUT_TOKENS` | `2048` | Longest answer a replay asks for |
 | `REPLAY_MAX_CALLS` | `20` | Most model calls one comparison may make (answers × variants) |
-| `PRICES_FILE` | — (`/prices/prices.json` in compose) | JSON file of model prices per million input and output tokens, for *Cost*. Unset or missing: every model shows "no price set" |
+| `PRICES_FILE` | — (`/prices/prices.json` in compose) | Your JSON file of model prices per million input and output tokens (or per search), for *Cost*. Optional; it wins over the automatic prices |
+| `PRICES_AUTO_UPDATE` | `true` | Download model prices from LiteLLM's list on startup and every 24 hours, saved next to the SQLite file (`/data/prices.auto.json`). `false`: no download, only your prices file |
+| `PRICES_URL` | LiteLLM's `model_prices_and_context_window.json` on GitHub | Where the automatic prices come from (same format) |
 
 `docker-compose.yml` passes every variable above to the sidecar, and `.env.example` explains each one. A variable left empty or unset keeps the default, except `CORRELATION_ID_PATHS`: unset uses the default, and empty turns it off. A test fails if the sidecar reads a variable that compose does not pass.
 
@@ -427,6 +446,8 @@ The sidecar logs `recalculated stored error signatures` with the counts. On Post
 
 **Replay, Compare, Score and Cost.** On startup the sidecar adds the `replays`, `comparisons`, `comparison_ratings` and `run_model_tokens` tables and the `model_tokens_at` column; nothing existing changes. It then reads the tokens per model of stored runs n8n still has, once each, in the background. If you use your own compose file, add `PRICES_FILE: /prices/prices.json` and the volume `./prices:/prices:ro` to the sidecar.
 
+**Automatic prices.** On startup the sidecar adds the `searches` column to `run_model_tokens`; nothing existing changes. It downloads the price list in the background (the sidecar needs outbound HTTPS to `raw.githubusercontent.com`, or set `PRICES_AUTO_UPDATE=false`). Your `prices/prices.json` is now optional and still wins. Costs of runs from before the first download are marked **~**. If you use your own compose file, `PRICES_AUTO_UPDATE` and `PRICES_URL` are optional.
+
 **Reviews, privacy and alerts.** On startup the sidecar adds the `review_state` column and the `reviews` and `error_group_state` tables. Existing error groups are recorded as open, without alerts. Pruning now skips reviewed runs. Daily totals are no longer rolled up again for days already saved.
 
 **Correlation ids.** On startup the sidecar adds the `correlation_id` and `correlation_source` columns to an older database (existing rows are kept). It then fills them in from the stored webhook requests and lets retries inherit them, and logs `filled in correlation ids` with the counts. It does this again when `CORRELATION_ID_PATHS` changes. Only ids read from requests or inherited are recalculated; ids sent on ingest are never touched.
@@ -462,5 +483,7 @@ On Windows, `@grafana/create-plugin` refuses to run (it requires WSL). This repo
 ## License
 
 MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Advait Ranade.
+
+Automatic model prices come from [LiteLLM](https://github.com/BerriAI/litellm)'s `model_prices_and_context_window.json` (MIT licence, Copyright (c) 2023 Berri AI), downloaded at run time; `sidecar/test/fixtures/litellm-sample.json` holds a few of its entries for the tests.
 
 The Grafana panel in `grafana-plugin/` was scaffolded with Grafana's `@grafana/create-plugin` and keeps the Apache-2.0 [license file](grafana-plugin/LICENSE) that came with it; its `.config/` folder is Grafana's and is used unchanged.

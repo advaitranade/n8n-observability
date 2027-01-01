@@ -1,5 +1,7 @@
-import { UNKNOWN_MODEL, costOf, mergeModelTokens, type CostSummary } from './cost.js';
+import { UNKNOWN_MODEL, byTokens, costOf, type CostSummary } from './cost.js';
 import { PriceBook } from './prices.js';
+import { dirname, join } from 'node:path';
+import { AutoPrices } from './autoPrices.js';
 import { timingSafeEqual } from 'node:crypto';
 import { Alerter } from './alerts.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -30,11 +32,21 @@ export interface AppDeps {
   helperRetryMs?: number;
   /** For tests: how the Replay webhook is called. */
   replayFetch?: typeof fetch;
+  /** For tests: the automatic prices (default: downloaded from PRICES_URL when PRICES_AUTO_UPDATE is on). */
+  autoPrices?: AutoPrices;
 }
 
 /** A cost summary in short, for lists: null when the run has no tokens. */
-function costBrief(s: CostSummary): { cost: number | null; estimated: boolean; complete: boolean; currency: string; unpriced_models: string[] } | null {
-  return s.lines.length ? { cost: s.cost, estimated: s.estimated, complete: s.complete, currency: s.currency, unpriced_models: s.unpriced_models } : null;
+function costBrief(s: CostSummary): { cost: number | null; estimated: boolean; price_estimated: boolean; complete: boolean; currency: string; unpriced_models: string[] } | null {
+  return s.lines.length ? { cost: s.cost, estimated: s.estimated, price_estimated: s.price_estimated, complete: s.complete, currency: s.currency, unpriced_models: s.unpriced_models } : null;
+}
+
+/** Where the automatic prices are saved: next to the SQLite file (/data in compose), also with Postgres; in memory for ":memory:". */
+function autoPricesFile(config: Config): string | null {
+  if (config.pricesAutoFile) {
+    return config.pricesAutoFile;
+  }
+  return config.sqlitePath === ':memory:' ? null : join(dirname(config.sqlitePath), 'prices.auto.json');
 }
 
 const MAX_BATCH = 500;
@@ -228,7 +240,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const replayPaths = [...new Set([REPLAY_PATH, webhookPathOf(config.replayWebhookUrl)].filter((p): p is string => p !== null))];
   const catalog = new WorkflowCatalog(n8n, config.telemetryWorkflows, undefined, replayPaths);
   const helperRuns = new HelperRunFilter(catalog, store, app.log, { enabled: n8n.configured, retryMs: deps.helperRetryMs });
-  const prices = new PriceBook(config.pricesFile, app.log);
+  const autoPrices =
+    deps.autoPrices ?? new AutoPrices({ enabled: config.pricesAutoUpdate, url: config.pricesUrl, file: config.pricesAutoUpdate ? autoPricesFile(config) : null, log: app.log });
+  const prices = new PriceBook(config.pricesFile, app.log, autoPrices);
   const enricher = new Enricher(store, n8n, {
       delayMs: config.enrichDelayMs,
       maxAttempts: config.enrichMaxAttempts,
@@ -269,8 +283,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     helperRuns.close();
     alerter?.stop();
     enricher.close();
+    autoPrices.stop();
   });
   app.addHook('onReady', async () => missedRuns.start());
+  // Model prices from LiteLLM's list: in the background, now and every 24 hours; never holds up startup.
+  app.addHook('onReady', async () => autoPrices.start());
   // Runs of helper workflows saved from traces (before they were skipped, or while n8n was unreachable).
   app.addHook('onReady', async () => {
     if (config.tracesEnabled) {
@@ -357,7 +374,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       all_reviews: 'GET /api/reviews?verdict=&limit=',
       comparisons: 'POST /api/comparisons/plan, POST|GET /api/comparisons, GET|DELETE /api/comparisons/:id',
       polling: 'GET /api/polling',
-      cost: 'GET /api/prices, GET /api/cost, GET /api/executions/:id/cost, GET /api/comparisons/:id/cost',
+      cost: 'GET /api/prices, POST /api/prices/refresh (needs READ_TOKEN), GET /api/cost, GET /api/executions/:id/cost, GET /api/comparisons/:id/cost',
       scores: 'GET /api/comparisons/:id/score, GET|PUT /api/comparisons/:id/blind, POST /api/comparisons/:id/judge[/plan]',
       error_group_state: 'GET|PUT /api/error-groups/state',
     },
@@ -512,7 +529,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       const tokens = await store.modelTokens(res.items.map((r) => r.execution_id).filter((id): id is string => Boolean(id)));
       return {
         total: res.total,
-        items: res.items.map((r) => ({ ...withUrl(r), cost: costBrief(costOf(tokens.get(r.execution_id ?? '') ?? [], prices)) })),
+        items: res.items.map((r) => ({ ...withUrl(r), cost: costBrief(costOf(tokens.get(r.execution_id ?? '') ?? [], prices, r.ts)) })),
       };
     });
 
@@ -529,15 +546,28 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return { ...withUrl(row), trace_nodes: row.has_trace_event ? await store.traceNodes(id) : [] };
     });
 
-    // ------------------------------------------------------------ cost: tokens per model × the prices file
+    // ------------------------------------------------------------ cost: tokens per model × the prices
     api.get('/api/prices', async () => prices.current());
+
+    // Downloads the automatic prices now. Needs READ_TOKEN: it makes the sidecar download from the internet.
+    api.post('/api/prices/refresh', async (_req, reply) => {
+      if (!config.readToken) {
+        return reply.code(409).send({ error: 'read_token_required', message: 'Set READ_TOKEN to refresh prices from Grafana.' });
+      }
+      if (!autoPrices.enabled) {
+        return reply.code(409).send({ error: 'auto_prices_off', message: 'Automatic prices are off (PRICES_AUTO_UPDATE=false).' });
+      }
+      const result = await autoPrices.refresh();
+      return { ...result, prices: prices.current() };
+    });
 
     api.get('/api/executions/:id/cost', async (req) => {
       const { id } = req.params as { id: string };
       if (!SAFE_ID.test(id)) {
         throw new ValidationError('Invalid execution id');
       }
-      return costOf((await store.modelTokens([id])).get(id) ?? [], prices);
+      const row = await store.getByExecutionId(id);
+      return costOf((await store.modelTokens([id])).get(id) ?? [], prices, row?.ts ?? null);
     });
 
     api.get(
@@ -556,18 +586,19 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
             workflow_id: rs[0]!.workflow_id || null,
             workflow_name: rs[0]!.workflow_name,
             // a run with two models is one run
-            runs: Math.max(...rs.map((r) => r.runs)),
+            runs: rs[0]!.runs,
             input_tokens: rs.reduce((n, r) => n + (r.input_tokens ?? 0), 0),
             output_tokens: rs.reduce((n, r) => n + (r.output_tokens ?? 0), 0),
             cost: s.cost,
             estimated: s.estimated,
+            price_estimated: s.price_estimated,
             complete: s.complete,
             unpriced_models: s.unpriced_models,
           };
         });
         workflows.sort((a, b) => (b.cost ?? -1) - (a.cost ?? -1) || b.input_tokens + b.output_tokens - (a.input_tokens + a.output_tokens));
-        const total = costOf(mergeModelTokens(rows), prices);
-        return { prices: prices.current(), total: { ...total, lines: undefined }, workflows, models: total.lines };
+        const total = costOf(rows, prices);
+        return { prices: prices.current(), total: { ...total, lines: undefined }, workflows, models: [...total.lines].sort(byTokens) };
       }
     );
 
@@ -1036,21 +1067,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       if (!loaded) {
         return reply;
       }
-      const asTokens = (rs: Array<{ model: string | null; input_tokens: number | null; output_tokens: number | null }>) =>
-        mergeModelTokens(
-          rs
-            .filter((r) => r.input_tokens !== null || r.output_tokens !== null)
-            .map((r) => ({ model: r.model?.trim() || UNKNOWN_MODEL, input_tokens: r.input_tokens, output_tokens: r.output_tokens, calls: 1, estimated: false }))
-        );
+      // each call priced as of when it was made
+      const asTokens = (rs: Array<{ model: string | null; input_tokens: number | null; output_tokens: number | null; created_at: number }>) =>
+        rs
+          .filter((r) => r.input_tokens !== null || r.output_tokens !== null)
+          .map((r) => ({ model: r.model?.trim() || UNKNOWN_MODEL, input_tokens: r.input_tokens, output_tokens: r.output_tokens, calls: 1, estimated: false, at: r.created_at }));
       const variants = loaded.cmp.variants.map((v, index) => {
         const rs = loaded.replays.filter((r) => r.variant_index === index);
         // priced by the model asked for (the provider may answer with a dated name; list it as an alias to match that)
         return { label: v.label, model: v.model, ...costOf(asTokens(rs), prices) };
       });
       const ai = (await store.ratings(id)).filter((r) => r.rater === 'ai');
-      const judge = costOf(asTokens(ai.map((r) => ({ model: r.judge_model, input_tokens: r.input_tokens, output_tokens: r.output_tokens }))), prices);
-      const all = [...variants.flatMap((v) => v.lines), ...judge.lines];
-      return { variants, judge, total: { ...costOf(mergeModelTokens(all), prices), lines: undefined } };
+      const judgeRows = asTokens(ai.map((r) => ({ model: r.judge_model, input_tokens: r.input_tokens, output_tokens: r.output_tokens, created_at: r.created_at })));
+      const judge = costOf(judgeRows, prices);
+      const all = [...loaded.cmp.variants.flatMap((_v, index) => asTokens(loaded.replays.filter((r) => r.variant_index === index))), ...judgeRows];
+      return { variants, judge, total: { ...costOf(all, prices), lines: undefined } };
     });
 
     api.get('/api/comparisons/:id/score', async (req, reply) => {

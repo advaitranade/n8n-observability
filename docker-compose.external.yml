@@ -72,8 +72,11 @@ services:
       REPLAY_TIMEOUT_SECONDS: ${REPLAY_TIMEOUT_SECONDS:-}
       REPLAY_MAX_OUTPUT_TOKENS: ${REPLAY_MAX_OUTPUT_TOKENS:-}
       REPLAY_MAX_CALLS: ${REPLAY_MAX_CALLS:-}
-      # model prices per million tokens (copy prices/prices.example.json to prices/prices.json)
+      # your model prices (copy prices/prices.example.json to prices/prices.json); they win over the automatic ones
       PRICES_FILE: ${PRICES_FILE:-/prices/prices.json}
+      # automatic prices from LiteLLM's list, saved in /data/prices.auto.json (default on)
+      PRICES_AUTO_UPDATE: ${PRICES_AUTO_UPDATE:-}
+      PRICES_URL: ${PRICES_URL:-}
       LOG_LEVEL: ${SIDECAR_LOG_LEVEL:-info}
       # a company server signed by its own CA: put the CA in ./certs and set NODE_EXTRA_CA_CERTS=/certs/<file>.pem
       NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}

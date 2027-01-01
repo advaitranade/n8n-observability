@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { SidecarClient } from '../api';
 import { jsonResponse } from '../testFixtures';
 import { CostValue, CostView, formatCost } from './Cost';
@@ -113,5 +113,126 @@ describe('Cost', () => {
     });
     render(<CostView client={c} from={1000} to={2000} workflow={[]} />);
     expect(await screen.findByTestId('cost-prices-note')).toHaveTextContent('PRICES_FILE is not set');
+  });
+
+  const auto = {
+    enabled: true,
+    used: true,
+    note: null,
+    source: 'LiteLLM',
+    license: 'MIT',
+    url: 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json',
+    fetched_at: '2026-12-15T08:45:00.000Z',
+    checked_at: '2026-12-15T08:45:00.000Z',
+    model_count: 5673,
+    error: null,
+    refreshing: false,
+  };
+  const autoReport = {
+    ...report,
+    prices: {
+      path: '/prices/prices.json',
+      loaded: false,
+      currency: 'USD',
+      error: 'No prices file at /prices/prices.json',
+      prices: [],
+      auto,
+    },
+    total: { ...report.total, price_estimated: true },
+    models: [
+      {
+        ...report.models[0],
+        model: 'gpt-4o-mini',
+        price_estimated: true,
+        price: {
+          model: 'gpt-4o-mini',
+          input_per_million: 0.15,
+          output_per_million: 0.6,
+          per_search: null,
+          source: 'auto',
+          provider: 'openai',
+          since: '2026-12-01T10:00:00.000Z',
+          estimated: true,
+        },
+      },
+      {
+        model: 'rerank-v3.5',
+        calls: 2,
+        input_tokens: null,
+        output_tokens: null,
+        searches: 3,
+        estimated: false,
+        price_estimated: false,
+        price: {
+          model: 'rerank-v3.5',
+          input_per_million: 0,
+          output_per_million: 0,
+          per_search: 0.002,
+          source: 'auto',
+          provider: 'cohere',
+          since: '2026-12-01T10:00:00.000Z',
+        },
+        cost: 0.006,
+      },
+      report.models[1],
+    ],
+  };
+
+  it('shows where each price came from and when the automatic prices were last updated', async () => {
+    const { client: c } = client(autoReport);
+    render(<CostView client={c} from={1000} to={2000} workflow={[]} />);
+    expect(await screen.findByTestId('cost-auto-prices')).toHaveTextContent('5673 models, updated');
+    // the automatic prices are set: no "no prices set" note
+    expect(screen.queryByTestId('cost-prices-note')).toBeNull();
+    const rows = within(screen.getByTestId('cost-models')).getAllByTestId('cost-model-row');
+    expect(rows[0]).toHaveTextContent('LiteLLM "gpt-4o-mini", since');
+    expect(rows[0]).toHaveTextContent('~$5.00');
+    expect(rows[1]).toHaveTextContent('3 searches');
+    expect(rows[1]).toHaveTextContent('$0.0020 per search');
+    expect(rows[1]).toHaveTextContent('$0.006');
+    expect(rows[2]).toHaveTextContent('no price set');
+    expect(screen.getByTestId('cost-total')).toHaveTextContent('~$6.30 +');
+  });
+
+  it('refreshes the prices with the button, then reloads the costs', async () => {
+    const fetchImpl = jest.fn(async (url: string, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? jsonResponse({
+            ok: false,
+            updated: false,
+            error: 'the price list answered HTTP 503',
+            changed: 0,
+            prices: autoReport.prices,
+          })
+        : jsonResponse(autoReport)
+    );
+    const c = new SidecarClient({ baseUrl: 'http://sidecar.test', fetchImpl: fetchImpl as unknown as typeof fetch });
+    render(<CostView client={c} from={1000} to={2000} workflow={[]} />);
+    fireEvent.click(await screen.findByTestId('cost-refresh-prices'));
+    expect(await screen.findByTestId('cost-refresh-message')).toHaveTextContent(
+      'Not updated: the price list answered HTTP 503. The last good prices are kept.'
+    );
+    const calls = fetchImpl.mock.calls as unknown as Array<[string, RequestInit | undefined]>;
+    expect(calls.find(([u, i]) => i?.method === 'POST')?.[0]).toBe('http://sidecar.test/api/prices/refresh');
+    await waitFor(() => expect(calls.filter(([u]) => u.includes('/api/cost?')).length).toBe(2));
+  });
+
+  it('has no refresh button when automatic prices are off', async () => {
+    const { client: c } = client({
+      ...autoReport,
+      prices: {
+        ...autoReport.prices,
+        auto: {
+          ...auto,
+          enabled: false,
+          used: false,
+          note: 'Automatic prices are off (PRICES_AUTO_UPDATE=false): only your prices file is used.',
+        },
+      },
+    });
+    render(<CostView client={c} from={1000} to={2000} workflow={[]} />);
+    expect(await screen.findByTestId('cost-auto-prices')).toHaveTextContent('(off)');
+    expect(screen.queryByTestId('cost-refresh-prices')).toBeNull();
+    expect(screen.getByTestId('cost-price-sources')).toHaveTextContent('PRICES_AUTO_UPDATE=false');
   });
 });

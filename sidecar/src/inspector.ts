@@ -57,6 +57,17 @@ export interface InspectedNode {
   input: ItemsBlock[];
   output: ItemsBlock[];
   llm: LlmInfo | null;
+  /** A reranker's call (e.g. Reranker Cohere): its model and searches, or null for other nodes. */
+  rerank?: RerankInfo | null;
+}
+
+export interface RerankInfo {
+  model: string | null;
+  /**
+   * Searches billed for the call: one per 100 documents, as Cohere counts them (a document over about 500 tokens
+   * may count as more). null when the documents were not recorded.
+   */
+  searches: number | null;
 }
 
 export interface Inspection {
@@ -86,6 +97,29 @@ export interface InspectOptions {
 }
 
 const LANGCHAIN_TYPE = /langchain|openai|anthropic|gemini|mistral|ollama|groq|llm|lmchat/i;
+const RERANKER_TYPE = /reranker/i;
+/** Models n8n's reranker nodes use when the workflow leaves the setting at its default (n8n then omits it). */
+const RERANKER_DEFAULT_MODEL: Record<string, string> = { '@n8n/n8n-nodes-langchain.rerankercohere': 'rerank-v3.5' };
+
+/** A reranker run: n8n records each call's input as { query, documents } on the ai_reranker connection. */
+function extractRerank(type: string | null, run: Obj, wfNode: Obj | undefined): RerankInfo | null {
+  const input = isObj(run.inputOverride) ? run.inputOverride : null;
+  if (!(type !== null && RERANKER_TYPE.test(type)) && !(input && 'ai_reranker' in input)) {
+    return null;
+  }
+  const model = modelFromParams(wfNode) ?? (type ? (RERANKER_DEFAULT_MODEL[type.toLowerCase()] ?? null) : null);
+  const items = input ? Object.values(input).flatMap(arr).flatMap(arr) : [];
+  let searches: number | null = items.length ? 0 : null;
+  for (const item of items) {
+    const docs = isObj(item) && isObj(item.json) ? item.json.documents : undefined;
+    if (!Array.isArray(docs) || searches === null) {
+      searches = null;
+      continue;
+    }
+    searches += Math.max(1, Math.ceil(docs.length / 100));
+  }
+  return { model, searches };
+}
 
 function num(v: unknown): number | null {
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
@@ -434,6 +468,7 @@ export function inspectExecution(raw: Obj, opts: InspectOptions): Inspection {
         input,
         output,
         llm: extractLlm(type, input, output, wfNode, hasAi, isObj(run.metadata) && isObj(run.metadata.tracing) ? run.metadata.tracing : null),
+        rerank: extractRerank(type, run, wfNode),
         _order: num(run.executionIndex) ?? Number.MAX_SAFE_INTEGER,
       });
     });

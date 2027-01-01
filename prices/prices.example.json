@@ -1,5 +1,5 @@
 {
-  "_readme": "Copy this file to prices/prices.json and add your models' prices from your provider's price page. Prices are per million tokens; keys starting with _ are ignored, so this example sets no prices. A model not listed shows 'no price set'. The sidecar reads the file again when it changes.",
+  "_readme": "Optional. Copy this file to prices/prices.json to set or override model prices: they win over the automatic prices from LiteLLM. Prices are per million tokens (or per_search for rerank models); keys starting with _ are ignored, so this example sets no prices. The sidecar reads the file again when it changes.",
   "currency": "USD",
   "models": {
     "_example-model-name": {

@@ -91,9 +91,14 @@ describe('a sidecar polling an n8n over HTTPS (n8n Cloud or a company server)', 
   }, 60_000);
 
   afterAll(async () => {
-    for (const c of children) {
-      c.kill();
-    }
+    // wait for each sidecar to exit: on Windows its database files stay locked until then
+    await Promise.all(
+      children.map((c) => {
+        const exited = c.exitCode !== null || c.signalCode !== null ? Promise.resolve() : new Promise((resolve) => c.once('exit', resolve));
+        c.kill();
+        return exited;
+      })
+    );
     await mock?.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -104,7 +109,7 @@ describe('a sidecar polling an n8n over HTTPS (n8n Cloud or a company server)', 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) {
       // nothing from the shell or the user's .env may leak in
-      if (/^(N8N_|DATABASE_URL|TEST_DATABASE_URL|READ_TOKEN|INGEST_TOKEN|MISSED_RUN_|NODE_EXTRA_CA_CERTS|PRICES_FILE|REPLAY_)/.test(k)) {
+      if (/^(N8N_|DATABASE_URL|TEST_DATABASE_URL|READ_TOKEN|INGEST_TOKEN|MISSED_RUN_|NODE_EXTRA_CA_CERTS|PRICES_|REPLAY_)/.test(k)) {
         delete env[k];
       }
     }
@@ -120,6 +125,8 @@ describe('a sidecar polling an n8n over HTTPS (n8n Cloud or a company server)', 
       TRACES_ENABLED: 'false',
       RETENTION_DAYS: '0',
       LOG_LEVEL: 'warn',
+      // tests never download the live price list
+      PRICES_AUTO_UPDATE: 'false',
       ...extraEnv,
     });
     const proc = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], { cwd: sidecarDir, env, stdio: ['ignore', 'pipe', 'pipe'] });

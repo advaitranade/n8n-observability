@@ -312,6 +312,8 @@ export interface CostBrief {
   cost: number | null;
   /** Some priced tokens are n8n estimates: shown with "~". */
   estimated: boolean;
+  /** Some costs use the earliest known price (the run is older than it): shown with "~". */
+  price_estimated?: boolean;
   /** Every model has a price. */
   complete: boolean;
   currency: string;
@@ -320,8 +322,19 @@ export interface CostBrief {
 
 export interface ModelPrice {
   model: string;
-  input_per_million: number;
-  output_per_million: number;
+  /** null: that kind of token has no price. */
+  input_per_million: number | null;
+  output_per_million: number | null;
+  /** Price of one search (rerank models). */
+  per_search?: number | null;
+  /** "file": your prices file; "auto": the automatic prices (LiteLLM). */
+  source?: 'file' | 'auto';
+  provider?: string | null;
+  /** When this automatic price was first seen. */
+  since?: string | null;
+  /** When the source was last updated. */
+  updated_at?: string | null;
+  estimated?: boolean;
 }
 
 export interface CostLine {
@@ -330,8 +343,11 @@ export interface CostLine {
   output_tokens: number | null;
   calls: number;
   estimated: boolean;
+  /** Rerank searches; null when not known. */
+  searches?: number | null;
   price: ModelPrice | null;
   cost: number | null;
+  price_estimated?: boolean;
 }
 
 export interface CostSummary extends CostBrief {
@@ -344,6 +360,32 @@ export interface PriceFileState {
   currency: string;
   error: string | null;
   prices: ModelPrice[];
+  updated_at?: string | null;
+  auto?: AutoPricesState | null;
+}
+
+export interface AutoPricesState {
+  enabled: boolean;
+  /** Used for models not in your file (not when your file is in another currency). */
+  used: boolean;
+  note: string | null;
+  source: string;
+  license: string;
+  url: string;
+  fetched_at: string | null;
+  checked_at: string | null;
+  model_count: number;
+  /** Why the last download was not used; the last good prices are kept. */
+  error: string | null;
+  refreshing: boolean;
+}
+
+export interface PriceRefreshResult {
+  ok: boolean;
+  updated: boolean;
+  error: string | null;
+  changed: number;
+  prices: PriceFileState;
 }
 
 export interface CostReport {

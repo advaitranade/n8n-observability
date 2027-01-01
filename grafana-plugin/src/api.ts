@@ -4,6 +4,7 @@ import type {
   ComparisonCost,
   CostReport,
   CostSummary,
+  PriceRefreshResult,
   Comparison,
   ComparisonCase,
   ComparisonPlan,
@@ -233,6 +234,11 @@ export class SidecarClient {
 
   cost(q: Pick<ExecutionQuery, 'from' | 'to' | 'workflow'>, signal?: AbortSignal): Promise<CostReport> {
     return this.get(`/api/cost${buildQueryString({ ...q })}`, signal);
+  }
+
+  /** Downloads the automatic prices now (needs READ_TOKEN on the sidecar). */
+  refreshPrices(): Promise<PriceRefreshResult> {
+    return this.request('POST', '/api/prices/refresh');
   }
 
   executionCost(executionId: string, signal?: AbortSignal): Promise<CostSummary> {
