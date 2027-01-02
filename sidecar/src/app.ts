@@ -7,6 +7,7 @@ import { Alerter } from './alerts.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import { replayDisabledReason, type Config } from './config.js';
+import { MIN_RUNS, compareModels } from './modelCompare.js';
 import type { Store } from './db/index.js';
 import { Enricher } from './enricher.js';
 import { inspectExecution } from './inspector.js';
@@ -416,6 +417,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       cost: 'GET /api/prices, POST /api/prices/refresh (needs READ_TOKEN), GET /api/cost, GET /api/executions/:id/cost, GET /api/comparisons/:id/cost',
       scores: 'GET /api/comparisons/:id/score, GET|PUT /api/comparisons/:id/blind, POST /api/comparisons/:id/judge[/plan]',
       error_group_state: 'GET|PUT /api/error-groups/state',
+      models_compare: 'GET /api/models/compare?from=&to=&workflow= (saved runs by model)',
+      setup: 'GET /api/setup (what is set up; no secrets)',
     },
   }));
 
@@ -640,6 +643,43 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         return { prices: prices.current(), total: { ...total, lines: undefined }, workflows, models: [...total.lines].sort(byTokens) };
       }
     );
+
+    // Saved runs compared by model: success rate, tokens, cost, time without waiting, tools and errors (no model is called).
+    api.get(
+      '/api/models/compare',
+      { schema: { querystring: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, workflow: { type: 'string' } } } } },
+      async (req) => {
+        const q = req.query as Record<string, unknown>;
+        const rows = await store.modelRuns({ from: timeParam(q.from, 'from'), to: timeParam(q.to, 'to'), workflow: csv(q.workflow) });
+        const tools = await store.toolNamesByRun([...new Set(rows.map((r) => r.execution_id))]);
+        return { min_runs: MIN_RUNS, runs: new Set(rows.map((r) => r.execution_id)).size, models: compareModels(rows, tools, prices) };
+      }
+    );
+
+    // What is set up, for a settings page: yes/no and counts only, never a secret, token or webhook address.
+    api.get('/api/setup', async () => {
+      const p = prices.current();
+      const replayOff = replayDisabledReason(config);
+      return {
+        database: store.dialect,
+        n8n_api: n8n.configured,
+        n8n_public_url: Boolean(config.n8nPublicUrl),
+        read_token: Boolean(config.readToken),
+        ingest_token: Boolean(config.ingestToken),
+        tracing: { enabled: config.tracesEnabled },
+        missed_run_poll: { enabled: missedRuns.enabled, interval_ms: config.missedRunPollMs },
+        replay: { enabled: replayOff === null, reason: replayOff, max_calls: config.replayMaxCalls, max_tool_steps: config.replayMaxToolSteps },
+        prices: {
+          file_loaded: p.loaded,
+          file_prices: p.prices.length,
+          currency: p.currency,
+          error: p.error,
+          auto: p.auto ? { enabled: p.auto.enabled, used: p.auto.used, fetched_at: p.auto.fetched_at, models: p.auto.model_count, note: p.auto.note } : null,
+        },
+        alerts: { enabled: Boolean(config.alertWebhookUrl), token: Boolean(config.alertWebhookToken), delay_ms: config.alertDelayMs, dashboard_link: Boolean(config.alertDashboardUrl) },
+        retention_days: config.retentionDays || null,
+      };
+    });
 
     // How reading n8n goes: warnings when runs may be deleted from n8n before they are read, and the rate limit.
     api.get('/api/polling', async () => {

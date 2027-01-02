@@ -1,4 +1,5 @@
 import type { ModelTokens } from '../cost.js';
+import type { ModelRunRow } from '../modelCompare.js';
 import { DEFAULT_CORRELATION_ID_PATHS, findCorrelationId, parseCorrelationPaths } from '../correlation.js';
 import { EMPTY_RESULT_TAG, type EmptyFinding } from '../emptyResult.js';
 import { SIGNATURE_VERSION, errorItem, errorSignature } from '../normalize.js';
@@ -122,6 +123,12 @@ export interface Store {
   markModelTokensRead(executionId: string): Promise<void>;
   modelTokens(executionIds: string[]): Promise<Map<string, ModelTokens[]>>;
   modelTokensByWorkflow(range: { from?: number; to?: number; workflow?: string[] }): Promise<Array<ModelTokens & { workflow_id: string; workflow_name: string | null; runs: number; at: number }>>;
+  /** Tokens per model of each finished, counted run in a time range, with the run's status, time and error. */
+  modelRuns(range: { from?: number; to?: number; workflow?: string[] }): Promise<ModelRunRow[]>;
+  /** The tool names each run's agents called, in order (one entry per call). */
+  toolNamesByRun(executionIds: string[]): Promise<Map<string, string[]>>;
+  /** Which database this is. */
+  readonly dialect: 'sqlite' | 'postgres';
   needingModelTokens(limit: number): Promise<ExecutionRow[]>;
   groupStates(): Promise<ErrorGroupState[]>;
   setGroupFixed(signature: string, failedNode: string | null, fixed: boolean): Promise<ErrorGroupState | null>;
@@ -1489,6 +1496,44 @@ export class SqlStore implements Store {
       }
       return row;
     });
+  }
+
+  get dialect(): 'sqlite' | 'postgres' {
+    return this.db.dialect;
+  }
+
+  async modelRuns(range: { from?: number; to?: number; workflow?: string[] }): Promise<ModelRunRow[]> {
+    const w = buildWhere({ from: range.from, to: range.to, workflow: range.workflow });
+    const rows = await this.db.query(
+      `SELECT t.*, e.ts AS ts, e.status AS status, e.duration_ms AS duration_ms, e.wait_ms AS wait_ms, e.error_message AS error_message, e.workflow_id AS workflow_id
+       FROM (SELECT * FROM executions ${w.sql ? w.sql + ' AND' : 'WHERE'} ${COUNTED_RUN} AND status NOT IN ('running', 'waiting')) e
+       JOIN run_model_tokens t ON t.execution_id = e.execution_id
+       ORDER BY e.ts DESC LIMIT 50000`,
+      w.params
+    );
+    return rows.map((r) => ({
+      ...modelTokensRow(r),
+      execution_id: String(r.execution_id),
+      ts: Number(r.ts),
+      status: String(r.status),
+      duration_ms: numOrNull(r.duration_ms),
+      wait_ms: numOrNull(r.wait_ms),
+      error_message: strOrNull(r.error_message),
+      workflow_id: strOrNull(r.workflow_id),
+    }));
+  }
+
+  async toolNamesByRun(executionIds: string[]): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>();
+    for (let i = 0; i < executionIds.length; i += 500) {
+      const chunk = executionIds.slice(i, i + 500);
+      const rows = await this.db.query(`SELECT * FROM agent_tool_runs WHERE execution_id IN (${chunk.map(() => '?').join(', ')})`, chunk);
+      for (const r of rows) {
+        const run = agentRunRow(r);
+        out.set(run.execution_id, [...(out.get(run.execution_id) ?? []), ...(run.calls ?? []).map((c) => c.tool_name)]);
+      }
+    }
+    return out;
   }
 
   /** Finished runs with tokens (or not read yet) whose tokens per model were never read from their execution data. */
