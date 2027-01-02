@@ -132,11 +132,13 @@ services:
   plugin-builder:
     profiles: ["build"]
     image: node:24-bookworm
-    working_dir: /work
+    # the panel uses /shared (code shared with the standalone UI), so both are mounted
+    working_dir: /work/grafana-plugin
     command: sh -c "npm ci --no-audit --no-fund && npm run build"
     volumes:
-      - ./grafana-plugin:/work
-      - plugin_node_modules:/work/node_modules
+      - ./grafana-plugin:/work/grafana-plugin
+      - ./shared:/work/shared:ro
+      - plugin_node_modules:/work/grafana-plugin/node_modules
 
 volumes:
   sidecar_data:
