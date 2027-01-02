@@ -342,7 +342,15 @@ function findResponse(output: unknown): string | null {
       return str(v);
     }
     return null;
-  });
+  }) ?? structuredOutput(output);
+}
+
+/**
+ * An agent's structured answer (with an output parser its "output" is a list or an object, not text), as JSON:
+ * the same form an agent replay's final answer takes, so the two can be compared.
+ */
+function structuredOutput(output: unknown): string | null {
+  return deepFind<string>(output, (k, v) => (k === 'output' && v !== null && typeof v === 'object' && (!Array.isArray(v) || v.length > 0) ? JSON.stringify(v) : null));
 }
 
 function modelFromParams(node: Obj | undefined): string | null {

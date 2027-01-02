@@ -168,6 +168,19 @@ function aiRun(opts: { calls: Call[]; stepTracing?: Record<string, unknown> | nu
 }
 const node = (r: ReturnType<typeof aiRun>, name: string, run = 0) => r.nodes.filter((n) => n.name === name)[run]!;
 
+describe("an agent's answer", () => {
+  it('is its structured output as JSON when it has an output parser (the form an agent replay answers in)', () => {
+    const ex = structuredClone(execution);
+    const answer = [{ recipient: 'ann@acme.com', subject: 'Renewal', message: 'Hi Ann' }];
+    ex.data.resultData.runData['AI Agent'][0].data = { main: [[{ json: { output: answer } }]] };
+    const agent = inspectExecution(ex, { maxItemsPerNode: 50, workflow, n8nUrl: null }).nodes.find((n) => n.name === 'AI Agent')!;
+    expect(agent.llm?.response).toBe(JSON.stringify(answer));
+    // a text answer is still read as text, and a model call's text wins over any output
+    expect(result0().nodes.find((n) => n.name === 'OpenAI Chat Model')!.llm!.response).toBe('2 + 2 = 4');
+  });
+});
+const result0 = () => inspectExecution(execution, { maxItemsPerNode: 50, workflow, n8nUrl: null });
+
 describe('token counts: reported or estimated by n8n', () => {
   it('uses the usage the provider reported, with reasoning tokens', () => {
     const r = aiRun({
